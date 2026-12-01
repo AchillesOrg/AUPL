@@ -1,0 +1,201 @@
+// Comprehensive AUPL language feature test suite
+// Tests: variables, globals, constants, arithmetic, bitwise, comparisons,
+// short-circuit logic, recursion, mutual recursion, loops, break/continue,
+// pointers, memory ops, native syscalls, and file I/O.
+
+const OS_MACOS = 1;
+const OS_LINUX = 2;
+const MAGIC = 0x1234;
+
+var g_counter: i64 = 100;
+var g_side_effect: i64 = 0;
+
+fn sys_write(fd: i64, buf: i64, len: i64) -> i64 {
+    if (target_os() == OS_MACOS) {
+        return syscall(4, fd, buf, len);
+    }
+    return syscall(1, fd, buf, len);
+}
+
+fn sys_read(fd: i64, buf: i64, len: i64) -> i64 {
+    if (target_os() == OS_MACOS) {
+        return syscall(3, fd, buf, len);
+    }
+    return syscall(0, fd, buf, len);
+}
+
+fn sys_open_read(path: i64) -> i64 {
+    if (target_os() == OS_MACOS) {
+        return syscall(5, path, 0, 0);
+    }
+    return syscall(2, path, 0, 0);
+}
+
+fn sys_open_write(path: i64) -> i64 {
+    if (target_os() == OS_MACOS) {
+        return syscall(5, path, 0x601, 420);
+    }
+    return syscall(2, path, 0x241, 420);
+}
+
+fn sys_close(fd: i64) -> i64 {
+    if (target_os() == OS_MACOS) {
+        return syscall(6, fd);
+    }
+    return syscall(3, fd);
+}
+
+fn sys_alloc(size: i64) -> i64 {
+    if (target_os() == OS_MACOS) {
+        return syscall(197, 0, size, 3, 0x1002, -1, 0);
+    }
+    return syscall(9, 0, size, 3, 0x22, -1, 0);
+}
+
+fn str_len(s: i64) -> i64 {
+    let n = 0;
+    while (load8(s + n) != 0) {
+        n = n + 1;
+    }
+    return n;
+}
+
+fn print(s: i64) {
+    sys_write(1, s, str_len(s));
+}
+
+fn fail(code: i64, msg: i64) -> i64 {
+    print("FAIL: ");
+    print(msg);
+    print("\n");
+    return code;
+}
+
+// Recursion: Fibonacci
+fn fib(n: i64) -> i64 {
+    if (n <= 1) {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+// Mutual recursion + forward call
+fn is_even(n: i64) -> i64 {
+    if (n == 0) { return 1; }
+    return is_odd(n - 1);
+}
+
+fn is_odd(n: i64) -> i64 {
+    if (n == 0) { return 0; }
+    return is_even(n - 1);
+}
+
+// 6-argument function test
+fn sum6(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
+    return a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6;
+}
+
+// Short-circuit side-effect helper
+fn bump() -> i64 {
+    g_side_effect = g_side_effect + 1;
+    return 1;
+}
+
+fn main(argc: i64, argv: i64) -> i64 {
+    // 1. Globals & constants
+    if (g_counter != 100) { return fail(1, "global initializer"); }
+    g_counter = g_counter + 23;
+    if (g_counter != 123) { return fail(2, "global mutation"); }
+    if (MAGIC != 4660) { return fail(3, "hex constant"); }
+
+    // 2. Arithmetic & precedence
+    let a: i64 = 2 + 3 * 4 - 10 / 2;
+    if (a != 9) { return fail(4, "arithmetic precedence"); }
+    if (17 % 5 != 2) { return fail(5, "modulo"); }
+    if (-a != -9) { return fail(6, "unary minus"); }
+
+    // 3. Bitwise & shifts
+    if ((0xF0 & 0x3C) != 0x30) { return fail(7, "bitand"); }
+    if ((0xF0 | 0x0F) != 0xFF) { return fail(8, "bitor"); }
+    if ((0xFF ^ 0xAA) != 0x55) { return fail(9, "bitxor"); }
+    if ((1 << 10) != 1024) { return fail(10, "shl"); }
+    if ((1024 >> 3) != 128) { return fail(11, "shr"); }
+    if ((~0 & 0xFF) != 0xFF) { return fail(12, "bitnot"); }
+
+    // 4. Comparisons & short-circuit logic
+    if (!(5 > 3 && 3 <= 3 && 4 != 5 && 4 == 4)) { return fail(13, "comparisons"); }
+    g_side_effect = 0;
+    if (false && bump() != 0) { return fail(14, "short-circuit &&"); }
+    if (g_side_effect != 0) { return fail(15, "&& evaluated rhs"); }
+    if (!(true || bump() != 0)) { return fail(16, "short-circuit ||"); }
+    if (g_side_effect != 0) { return fail(17, "|| evaluated rhs"); }
+
+    // 5. Functions, recursion, mutual recursion, 6 args
+    if (fib(12) != 144) { return fail(18, "recursion fib(12)"); }
+    if (is_even(10) != 1 || is_odd(10) != 0 || is_odd(11) != 1) {
+        return fail(19, "mutual recursion");
+    }
+    if (sum6(1, 2, 3, 4, 5, 6) != 91) { return fail(20, "6-arg call"); }
+
+    // 6. Loops, continue, break
+    let total = 0;
+    let i = 0;
+    while (i < 20) {
+        i = i + 1;
+        if (i % 2 == 0) {
+            continue;
+        }
+        if (i > 11) {
+            break;
+        }
+        total = total + i;
+    }
+    // 1 + 3 + 5 + 7 + 9 + 11 = 36
+    if (total != 36) { return fail(21, "while/continue/break"); }
+
+    // 7. Pointers & memory operations
+    let local_val: i64 = 77;
+    let p: i64 = &local_val;
+    store64(p, 999);
+    if (local_val != 999) { return fail(22, "address-of local"); }
+
+    let gp: i64 = &g_counter;
+    store64(gp, 555);
+    if (g_counter != 555) { return fail(23, "address-of global"); }
+
+    let buf = sys_alloc(4096);
+    if (buf <= 0) { return fail(24, "mmap alloc"); }
+    store8(buf, 0xAB);
+    store32(buf + 4, 0xDEADBEEF);
+    store64(buf + 16, 0x0123456789ABCDEF);
+    if (load8(buf) != 0xAB) { return fail(25, "load8/store8"); }
+    if (load32(buf + 4) != 0xDEADBEEF) { return fail(26, "load32/store32"); }
+    if (load64(buf + 16) != 0x0123456789ABCDEF) { return fail(27, "load64/store64"); }
+
+    // 8. Native File I/O
+    let path = "/tmp/aupl_io_test.txt";
+    let msg = "Hello from native AUPL!\n";
+    let mlen = str_len(msg);
+    let wfd = sys_open_write(path);
+    if (wfd < 0) { return fail(28, "open write"); }
+    let nw = sys_write(wfd, msg, mlen);
+    sys_close(wfd);
+    if (nw != mlen) { return fail(29, "file write"); }
+
+    let rfd = sys_open_read(path);
+    if (rfd < 0) { return fail(30, "open read"); }
+    let rbuf = sys_alloc(256);
+    let nr = sys_read(rfd, rbuf, 256);
+    sys_close(rfd);
+    if (nr != mlen) { return fail(31, "file read length"); }
+    let k = 0;
+    while (k < mlen) {
+        if (load8(rbuf + k) != load8(msg + k)) {
+            return fail(32, "file read content mismatch");
+        }
+        k = k + 1;
+    }
+
+    print("ALL AUPL TESTS PASSED\n");
+    return 0;
+}

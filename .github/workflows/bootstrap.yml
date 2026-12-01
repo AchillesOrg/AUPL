@@ -1,12 +1,25 @@
-name: Bootstrap
+name: Bootstrap & Self-Host
+
 on: [push, pull_request]
+
 permissions:
   contents: read
+
 jobs:
-  self-rebuild:
-    runs-on: ubuntu-latest
+  self-host:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS ARM64 (Mach-O)
+            os: macos-latest
+          - name: Linux x86-64 (ELF)
+            os: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - run: sh bootstrap/seed.sh
-      - run: timeout 10 ./auplc < bootstrap/compiler.aupl > stage2
-      - run: cmp auplc stage2
+      - name: Verify architecture
+        run: uname -a
+      - name: Bootstrap, self-compile, verify reproducibility & run test suite
+        run: sh tests/run_tests.sh

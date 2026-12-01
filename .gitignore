@@ -1,0 +1,8 @@
+auplc
+auplc-stage0
+auplc-stage1
+auplc-stage2
+auplc-cross-*
+expected-*
+test-suite-bin
+stage2

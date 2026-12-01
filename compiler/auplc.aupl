@@ -1,0 +1,2431 @@
+// ============================================================================
+// AUPL — Achilles Universal Programming Language
+// Self-Hosting Native Compiler (compiler/auplc.aupl)
+//
+// Targets:
+//   1 = macOS ARM64 (Mach-O with embedded SHA-256 ad-hoc LC_CODE_SIGNATURE)
+//   2 = Linux x86-64 (ELF64 static executable)
+//
+// Usage:
+//   auplc <input.aupl> <output> [--target arm64-macos | --target x86_64-linux]
+// ============================================================================
+
+const OS_MACOS_ARM64 = 1;
+const OS_LINUX_X86_64 = 2;
+
+// Token kinds
+const TOK_EOF = 0;
+const TOK_INT = 1;
+const TOK_STR = 2;
+const TOK_IDENT = 3;
+const TOK_FN = 10;
+const TOK_LET = 11;
+const TOK_VAR = 12;
+const TOK_CONST = 13;
+const TOK_IF = 14;
+const TOK_ELSE = 15;
+const TOK_WHILE = 16;
+const TOK_BREAK = 17;
+const TOK_CONTINUE = 18;
+const TOK_RETURN = 19;
+const TOK_TRUE = 20;
+const TOK_FALSE = 21;
+
+const TOK_LPAREN = 30;
+const TOK_RPAREN = 31;
+const TOK_LBRACE = 32;
+const TOK_RBRACE = 33;
+const TOK_COMMA = 34;
+const TOK_SEMI = 35;
+const TOK_COLON = 36;
+const TOK_ARROW = 37;
+const TOK_ASSIGN = 38;
+
+const TOK_PLUS = 40;
+const TOK_MINUS = 41;
+const TOK_STAR = 42;
+const TOK_SLASH = 43;
+const TOK_PERCENT = 44;
+const TOK_AMP = 45;
+const TOK_PIPE = 46;
+const TOK_CARET = 47;
+const TOK_TILDE = 48;
+const TOK_BANG = 49;
+const TOK_SHL = 50;
+const TOK_SHR = 51;
+const TOK_EQ = 52;
+const TOK_NE = 53;
+const TOK_LT = 54;
+const TOK_LE = 55;
+const TOK_GT = 56;
+const TOK_GE = 57;
+const TOK_AND = 58;
+const TOK_OR = 59;
+
+// Patch kinds
+const PATCH_CALL = 1;
+const PATCH_RODATA = 2;
+const PATCH_GLOBAL = 3;
+
+// Buffer capacities
+const SRC_CAP = 1048576;
+const CODE_CAP = 1048576;
+const RODATA_CAP = 262144;
+const OUT_CAP = 2097152;
+const NAME_POOL_CAP = 262144;
+const MAX_SYMS = 2048;
+const MAX_LOCALS = 256;
+const MAX_PATCHES = 32768;
+const MAX_LOOP_DEPTH = 64;
+const MAX_LOOP_BREAKS = 256;
+
+// Global compiler state
+var g_target: i64 = 0;
+
+// Input source
+var g_src: i64 = 0;
+var g_src_len: i64 = 0;
+var g_pos: i64 = 0;
+var g_line: i64 = 1;
+
+// Current token
+var g_tok: i64 = 0;
+var g_tok_val: i64 = 0;
+var g_tok_str: i64 = 0;
+var g_tok_len: i64 = 0;
+
+// Code / Rodata / Output buffers
+var g_code: i64 = 0;
+var g_code_len: i64 = 0;
+var g_rodata: i64 = 0;
+var g_rodata_len: i64 = 0;
+var g_out: i64 = 0;
+var g_out_len: i64 = 0;
+
+// Name string pool
+var g_names: i64 = 0;
+var g_names_len: i64 = 0;
+
+// Constants table: name_ptr, name_len, value
+var g_const_nptr: i64 = 0;
+var g_const_nlen: i64 = 0;
+var g_const_val: i64 = 0;
+var g_const_count: i64 = 0;
+
+// Globals table: name_ptr, name_len, init_val (stored in BSS; init_val=0)
+var g_glob_nptr: i64 = 0;
+var g_glob_nlen: i64 = 0;
+var g_glob_init: i64 = 0;
+var g_glob_count: i64 = 0;
+
+// Functions table: name_ptr, name_len, code_off, defined
+var g_fn_nptr: i64 = 0;
+var g_fn_nlen: i64 = 0;
+var g_fn_off: i64 = 0;
+var g_fn_def: i64 = 0;
+var g_fn_count: i64 = 0;
+
+// Locals table (per function): name_ptr, name_len
+var g_loc_nptr: i64 = 0;
+var g_loc_nlen: i64 = 0;
+var g_loc_count: i64 = 0;
+
+// Patches table: kind, code_off, target_id (fn_idx / rodata_off / glob_idx)
+var g_patch_kind: i64 = 0;
+var g_patch_off: i64 = 0;
+var g_patch_id: i64 = 0;
+var g_patch_count: i64 = 0;
+
+// Loop break/continue tracking
+var g_loop_depth: i64 = 0;
+var g_loop_cont: i64 = 0;
+var g_break_pos: i64 = 0;
+var g_break_depth: i64 = 0;
+var g_break_count: i64 = 0;
+
+// SHA-256 scratch buffers
+var g_sha_k: i64 = 0;
+var g_sha_w: i64 = 0;
+var g_sha_h: i64 = 0;
+var g_sha_blk: i64 = 0;
+
+// ============================================================================
+// 1. OS Wrappers & Utility Functions
+// ============================================================================
+
+fn os_exit(code: i64) {
+    if (target_os() == OS_MACOS_ARM64) {
+        syscall(1, code);
+    } else {
+        syscall(60, code);
+    }
+}
+
+fn os_write(fd: i64, buf: i64, len: i64) -> i64 {
+    if (target_os() == OS_MACOS_ARM64) {
+        return syscall(4, fd, buf, len);
+    }
+    return syscall(1, fd, buf, len);
+}
+
+fn os_read(fd: i64, buf: i64, len: i64) -> i64 {
+    if (target_os() == OS_MACOS_ARM64) {
+        return syscall(3, fd, buf, len);
+    }
+    return syscall(0, fd, buf, len);
+}
+
+fn os_open_read(path: i64) -> i64 {
+    if (target_os() == OS_MACOS_ARM64) {
+        return syscall(5, path, 0, 0);
+    }
+    return syscall(2, path, 0, 0);
+}
+
+fn os_open_write(path: i64) -> i64 {
+    if (target_os() == OS_MACOS_ARM64) {
+        // O_WRONLY (1) | O_CREAT (0x200) | O_TRUNC (0x400) = 0x601, mode 0755 = 493
+        return syscall(5, path, 0x601, 493);
+    }
+    // Linux: O_WRONLY (1) | O_CREAT (0x40) | O_TRUNC (0x200) = 0x241, mode 0755 = 493
+    return syscall(2, path, 0x241, 493);
+}
+
+fn os_close(fd: i64) -> i64 {
+    if (target_os() == OS_MACOS_ARM64) {
+        return syscall(6, fd);
+    }
+    return syscall(3, fd);
+}
+
+fn os_chmod(path: i64, mode: i64) -> i64 {
+    if (target_os() == OS_MACOS_ARM64) {
+        return syscall(15, path, mode);
+    }
+    return syscall(90, path, mode);
+}
+
+fn os_alloc(size: i64) -> i64 {
+    if (target_os() == OS_MACOS_ARM64) {
+        // SYS_mmap = 197, PROT_READ|PROT_WRITE = 3, MAP_PRIVATE|MAP_ANON = 0x1002
+        return syscall(197, 0, size, 3, 0x1002, -1, 0);
+    }
+    // Linux SYS_mmap = 9, PROT_READ|PROT_WRITE = 3, MAP_PRIVATE|MAP_ANONYMOUS = 0x22
+    return syscall(9, 0, size, 3, 0x22, -1, 0);
+}
+
+fn str_len(s: i64) -> i64 {
+    let n = 0;
+    while (load8(s + n) != 0) {
+        n = n + 1;
+    }
+    return n;
+}
+
+fn str_eq(a: i64, b: i64) -> i64 {
+    let i = 0;
+    while (true) {
+        let ca = load8(a + i);
+        let cb = load8(b + i);
+        if (ca != cb) {
+            return 0;
+        }
+        if (ca == 0) {
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn mem_eq(a: i64, alen: i64, b: i64, blen: i64) -> i64 {
+    if (alen != blen) {
+        return 0;
+    }
+    let i = 0;
+    while (i < alen) {
+        if (load8(a + i) != load8(b + i)) {
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn mem_copy(dst: i64, src: i64, len: i64) {
+    let i = 0;
+    while (i < len) {
+        store8(dst + i, load8(src + i));
+        i = i + 1;
+    }
+}
+
+fn mem_zero(dst: i64, len: i64) {
+    let i = 0;
+    while (i < len) {
+        store8(dst + i, 0);
+        i = i + 1;
+    }
+}
+
+fn eprint(s: i64) {
+    os_write(2, s, str_len(s));
+}
+
+fn eprint_int(n: i64) {
+    let buf = os_alloc(64);
+    let neg = 0;
+    if (n < 0) {
+        neg = 1;
+        n = -n;
+    }
+    let pos = 63;
+    if (n == 0) {
+        store8(buf + pos, '0');
+        pos = pos - 1;
+    } else {
+        while (n > 0) {
+            let d = n % 10;
+            store8(buf + pos, '0' + d);
+            pos = pos - 1;
+            n = n / 10;
+        }
+    }
+    if (neg != 0) {
+        store8(buf + pos, '-');
+        pos = pos - 1;
+    }
+    os_write(2, buf + pos + 1, 63 - pos);
+}
+
+fn fatal(msg: i64) {
+    eprint("auplc error (line ");
+    eprint_int(g_line);
+    eprint("): ");
+    eprint(msg);
+    eprint("\n");
+    os_exit(1);
+}
+
+fn align_up(v: i64, a: i64) -> i64 {
+    let r = v % a;
+    if (r == 0) {
+        return v;
+    }
+    return v + (a - r);
+}
+
+// ============================================================================
+// 2. Buffer Emitters
+// ============================================================================
+
+fn emit8(b: i64) {
+    store8(g_code + g_code_len, b & 0xFF);
+    g_code_len = g_code_len + 1;
+}
+
+fn emit32(v: i64) {
+    store32(g_code + g_code_len, v);
+    g_code_len = g_code_len + 4;
+}
+
+fn emit64(v: i64) {
+    store64(g_code + g_code_len, v);
+    g_code_len = g_code_len + 8;
+}
+
+fn patch32(off: i64, v: i64) {
+    store32(g_code + off, v);
+}
+
+fn patch64(off: i64, v: i64) {
+    store64(g_code + off, v);
+}
+
+fn out_u8(b: i64) {
+    store8(g_out + g_out_len, b & 0xFF);
+    g_out_len = g_out_len + 1;
+}
+
+fn out_u16_le(v: i64) {
+    out_u8(v & 0xFF);
+    out_u8((v >> 8) & 0xFF);
+}
+
+fn out_u32_le(v: i64) {
+    store32(g_out + g_out_len, v);
+    g_out_len = g_out_len + 4;
+}
+
+fn out_u64_le(v: i64) {
+    store64(g_out + g_out_len, v);
+    g_out_len = g_out_len + 8;
+}
+
+fn out_u32_be(v: i64) {
+    out_u8((v >> 24) & 0xFF);
+    out_u8((v >> 16) & 0xFF);
+    out_u8((v >> 8) & 0xFF);
+    out_u8(v & 0xFF);
+}
+
+fn out_u64_be(v: i64) {
+    out_u32_be((v >> 32) & 0xFFFFFFFF);
+    out_u32_be(v & 0xFFFFFFFF);
+}
+
+fn out_str_padded(s: i64, total: i64) {
+    let n = str_len(s);
+    let i = 0;
+    while (i < total) {
+        if (i < n) {
+            out_u8(load8(s + i));
+        } else {
+            out_u8(0);
+        }
+        i = i + 1;
+    }
+}
+
+fn out_zeros(n: i64) {
+    let i = 0;
+    while (i < n) {
+        out_u8(0);
+        i = i + 1;
+    }
+}
+
+// ============================================================================
+// 3. SHA-256 (for macOS ARM64 LC_CODE_SIGNATURE)
+// ============================================================================
+
+fn sha256_init_k() {
+    store32(g_sha_k + 0, 0x428a2f98);
+    store32(g_sha_k + 4, 0x71374491);
+    store32(g_sha_k + 8, 0xb5c0fbcf);
+    store32(g_sha_k + 12, 0xe9b5dba5);
+    store32(g_sha_k + 16, 0x3956c25b);
+    store32(g_sha_k + 20, 0x59f111f1);
+    store32(g_sha_k + 24, 0x923f82a4);
+    store32(g_sha_k + 28, 0xab1c5ed5);
+    store32(g_sha_k + 32, 0xd807aa98);
+    store32(g_sha_k + 36, 0x12835b01);
+    store32(g_sha_k + 40, 0x243185be);
+    store32(g_sha_k + 44, 0x550c7dc3);
+    store32(g_sha_k + 48, 0x72be5d74);
+    store32(g_sha_k + 52, 0x80deb1fe);
+    store32(g_sha_k + 56, 0x9bdc06a7);
+    store32(g_sha_k + 60, 0xc19bf174);
+    store32(g_sha_k + 64, 0xe49b69c1);
+    store32(g_sha_k + 68, 0xefbe4786);
+    store32(g_sha_k + 72, 0x0fc19dc6);
+    store32(g_sha_k + 76, 0x240ca1cc);
+    store32(g_sha_k + 80, 0x2de92c6f);
+    store32(g_sha_k + 84, 0x4a7484aa);
+    store32(g_sha_k + 88, 0x5cb0a9dc);
+    store32(g_sha_k + 92, 0x76f988da);
+    store32(g_sha_k + 96, 0x983e5152);
+    store32(g_sha_k + 100, 0xa831c66d);
+    store32(g_sha_k + 104, 0xb00327c8);
+    store32(g_sha_k + 108, 0xbf597fc7);
+    store32(g_sha_k + 112, 0xc6e00bf3);
+    store32(g_sha_k + 116, 0xd5a79147);
+    store32(g_sha_k + 120, 0x06ca6351);
+    store32(g_sha_k + 124, 0x14292967);
+    store32(g_sha_k + 128, 0x27b70a85);
+    store32(g_sha_k + 132, 0x2e1b2138);
+    store32(g_sha_k + 136, 0x4d2c6dfc);
+    store32(g_sha_k + 140, 0x53380d13);
+    store32(g_sha_k + 144, 0x650a7354);
+    store32(g_sha_k + 148, 0x766a0abb);
+    store32(g_sha_k + 152, 0x81c2c92e);
+    store32(g_sha_k + 156, 0x92722c85);
+    store32(g_sha_k + 160, 0xa2bfe8a1);
+    store32(g_sha_k + 164, 0xa81a664b);
+    store32(g_sha_k + 168, 0xc24b8b70);
+    store32(g_sha_k + 172, 0xc76c51a3);
+    store32(g_sha_k + 176, 0xd192e819);
+    store32(g_sha_k + 180, 0xd6990624);
+    store32(g_sha_k + 184, 0xf40e3585);
+    store32(g_sha_k + 188, 0x106aa070);
+    store32(g_sha_k + 192, 0x19a4c116);
+    store32(g_sha_k + 196, 0x1e376c08);
+    store32(g_sha_k + 200, 0x2748774c);
+    store32(g_sha_k + 204, 0x34b0bcb5);
+    store32(g_sha_k + 208, 0x391c0cb3);
+    store32(g_sha_k + 212, 0x4ed8aa4a);
+    store32(g_sha_k + 216, 0x5b9cca4f);
+    store32(g_sha_k + 220, 0x682e6ff3);
+    store32(g_sha_k + 224, 0x748f82ee);
+    store32(g_sha_k + 228, 0x78a5636f);
+    store32(g_sha_k + 232, 0x84c87814);
+    store32(g_sha_k + 236, 0x8cc70208);
+    store32(g_sha_k + 240, 0x90befffa);
+    store32(g_sha_k + 244, 0xa4506ceb);
+    store32(g_sha_k + 248, 0xbef9a3f7);
+    store32(g_sha_k + 252, 0xc67178f2);
+}
+
+fn rotr32(x: i64, n: i64) -> i64 {
+    let v = x & 0xFFFFFFFF;
+    return ((v >> n) | (v << (32 - n))) & 0xFFFFFFFF;
+}
+
+fn sha256_compress(blk: i64) {
+    let i = 0;
+    while (i < 16) {
+        let b0 = load8(blk + i * 4 + 0);
+        let b1 = load8(blk + i * 4 + 1);
+        let b2 = load8(blk + i * 4 + 2);
+        let b3 = load8(blk + i * 4 + 3);
+        let word = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+        store32(g_sha_w + i * 4, word);
+        i = i + 1;
+    }
+    while (i < 64) {
+        let w15 = load32(g_sha_w + (i - 15) * 4);
+        let w2 = load32(g_sha_w + (i - 2) * 4);
+        let s0 = rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >> 3);
+        let s1 = rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >> 10);
+        let w16 = load32(g_sha_w + (i - 16) * 4);
+        let w7 = load32(g_sha_w + (i - 7) * 4);
+        let wn = (w16 + s0 + w7 + s1) & 0xFFFFFFFF;
+        store32(g_sha_w + i * 4, wn);
+        i = i + 1;
+    }
+
+    let a = load32(g_sha_h + 0);
+    let b = load32(g_sha_h + 4);
+    let c = load32(g_sha_h + 8);
+    let d = load32(g_sha_h + 12);
+    let e = load32(g_sha_h + 16);
+    let f = load32(g_sha_h + 20);
+    let g = load32(g_sha_h + 24);
+    let h = load32(g_sha_h + 28);
+
+    i = 0;
+    while (i < 64) {
+        let S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+        let ch = (e & f) ^ ((~e & 0xFFFFFFFF) & g);
+        let temp1 = (h + S1 + ch + load32(g_sha_k + i * 4) + load32(g_sha_w + i * 4)) & 0xFFFFFFFF;
+        let S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = (S0 + maj) & 0xFFFFFFFF;
+
+        h = g;
+        g = f;
+        f = e;
+        e = (d + temp1) & 0xFFFFFFFF;
+        d = c;
+        c = b;
+        b = a;
+        a = (temp1 + temp2) & 0xFFFFFFFF;
+        i = i + 1;
+    }
+
+    store32(g_sha_h + 0, (load32(g_sha_h + 0) + a) & 0xFFFFFFFF);
+    store32(g_sha_h + 4, (load32(g_sha_h + 4) + b) & 0xFFFFFFFF);
+    store32(g_sha_h + 8, (load32(g_sha_h + 8) + c) & 0xFFFFFFFF);
+    store32(g_sha_h + 12, (load32(g_sha_h + 12) + d) & 0xFFFFFFFF);
+    store32(g_sha_h + 16, (load32(g_sha_h + 16) + e) & 0xFFFFFFFF);
+    store32(g_sha_h + 20, (load32(g_sha_h + 20) + f) & 0xFFFFFFFF);
+    store32(g_sha_h + 24, (load32(g_sha_h + 24) + g) & 0xFFFFFFFF);
+    store32(g_sha_h + 28, (load32(g_sha_h + 28) + h) & 0xFFFFFFFF);
+}
+
+fn sha256_emit_page(data: i64, len: i64) {
+    store32(g_sha_h + 0, 0x6a09e667);
+    store32(g_sha_h + 4, 0xbb67ae85);
+    store32(g_sha_h + 8, 0x3c6ef372);
+    store32(g_sha_h + 12, 0xa54ff53a);
+    store32(g_sha_h + 16, 0x510e527f);
+    store32(g_sha_h + 20, 0x9b05688c);
+    store32(g_sha_h + 24, 0x1f83d9ab);
+    store32(g_sha_h + 28, 0x5be0cd19);
+
+    let off = 0;
+    while (off + 64 <= len) {
+        sha256_compress(data + off);
+        off = off + 64;
+    }
+
+    // Final padded block(s)
+    let rem = len - off;
+    mem_zero(g_sha_blk, 64);
+    mem_copy(g_sha_blk, data + off, rem);
+    store8(g_sha_blk + rem, 0x80);
+    if (rem >= 56) {
+        sha256_compress(g_sha_blk);
+        mem_zero(g_sha_blk, 64);
+    }
+    let bitlen = len * 8;
+    store8(g_sha_blk + 56, (bitlen >> 56) & 0xFF);
+    store8(g_sha_blk + 57, (bitlen >> 48) & 0xFF);
+    store8(g_sha_blk + 58, (bitlen >> 40) & 0xFF);
+    store8(g_sha_blk + 59, (bitlen >> 32) & 0xFF);
+    store8(g_sha_blk + 60, (bitlen >> 24) & 0xFF);
+    store8(g_sha_blk + 61, (bitlen >> 16) & 0xFF);
+    store8(g_sha_blk + 62, (bitlen >> 8) & 0xFF);
+    store8(g_sha_blk + 63, bitlen & 0xFF);
+    sha256_compress(g_sha_blk);
+
+    let i = 0;
+    while (i < 8) {
+        out_u32_be(load32(g_sha_h + i * 4));
+        i = i + 1;
+    }
+}
+
+// ============================================================================
+// 4. Symbol Tables & Patch List
+// ============================================================================
+
+fn intern_name(ptr: i64, len: i64) -> i64 {
+    let dst = g_names + g_names_len;
+    mem_copy(dst, ptr, len);
+    store8(dst + len, 0);
+    g_names_len = g_names_len + len + 1;
+    return dst;
+}
+
+fn find_const(ptr: i64, len: i64) -> i64 {
+    let i = 0;
+    while (i < g_const_count) {
+        if (mem_eq(load64(g_const_nptr + i * 8), load64(g_const_nlen + i * 8), ptr, len) != 0) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn add_const(ptr: i64, len: i64, val: i64) {
+    let idx = g_const_count;
+    store64(g_const_nptr + idx * 8, intern_name(ptr, len));
+    store64(g_const_nlen + idx * 8, len);
+    store64(g_const_val + idx * 8, val);
+    g_const_count = g_const_count + 1;
+}
+
+fn find_global(ptr: i64, len: i64) -> i64 {
+    let i = 0;
+    while (i < g_glob_count) {
+        if (mem_eq(load64(g_glob_nptr + i * 8), load64(g_glob_nlen + i * 8), ptr, len) != 0) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn add_global(ptr: i64, len: i64, init_val: i64) -> i64 {
+    let idx = g_glob_count;
+    store64(g_glob_nptr + idx * 8, intern_name(ptr, len));
+    store64(g_glob_nlen + idx * 8, len);
+    store64(g_glob_init + idx * 8, init_val);
+    g_glob_count = g_glob_count + 1;
+    return idx;
+}
+
+fn find_or_add_fn(ptr: i64, len: i64) -> i64 {
+    let i = 0;
+    while (i < g_fn_count) {
+        if (mem_eq(load64(g_fn_nptr + i * 8), load64(g_fn_nlen + i * 8), ptr, len) != 0) {
+            return i;
+        }
+        i = i + 1;
+    }
+    let idx = g_fn_count;
+    store64(g_fn_nptr + idx * 8, intern_name(ptr, len));
+    store64(g_fn_nlen + idx * 8, len);
+    store64(g_fn_off + idx * 8, 0);
+    store64(g_fn_def + idx * 8, 0);
+    g_fn_count = g_fn_count + 1;
+    return idx;
+}
+
+fn find_local(ptr: i64, len: i64) -> i64 {
+    let i = g_loc_count - 1;
+    while (i >= 0) {
+        if (mem_eq(load64(g_loc_nptr + i * 8), load64(g_loc_nlen + i * 8), ptr, len) != 0) {
+            return i;
+        }
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn add_local(ptr: i64, len: i64) -> i64 {
+    let idx = g_loc_count;
+    store64(g_loc_nptr + idx * 8, intern_name(ptr, len));
+    store64(g_loc_nlen + idx * 8, len);
+    g_loc_count = g_loc_count + 1;
+    return idx;
+}
+
+fn add_patch(kind: i64, off: i64, id: i64) {
+    let idx = g_patch_count;
+    store64(g_patch_kind + idx * 8, kind);
+    store64(g_patch_off + idx * 8, off);
+    store64(g_patch_id + idx * 8, id);
+    g_patch_count = g_patch_count + 1;
+}
+
+// ============================================================================
+// 5. Lexer
+// ============================================================================
+
+fn is_alpha(c: i64) -> i64 {
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
+        return 1;
+    }
+    return 0;
+}
+
+fn is_digit(c: i64) -> i64 {
+    if (c >= '0' && c <= '9') {
+        return 1;
+    }
+    return 0;
+}
+
+fn is_alnum(c: i64) -> i64 {
+    if (is_alpha(c) != 0 || is_digit(c) != 0) {
+        return 1;
+    }
+    return 0;
+}
+
+fn hex_val(c: i64) -> i64 {
+    if (c >= '0' && c <= '9') { return c - '0'; }
+    if (c >= 'a' && c <= 'f') { return c - 'a' + 10; }
+    if (c >= 'A' && c <= 'F') { return c - 'A' + 10; }
+    return -1;
+}
+
+fn peek_char() -> i64 {
+    if (g_pos >= g_src_len) {
+        return 0;
+    }
+    return load8(g_src + g_pos);
+}
+
+fn peek_char2() -> i64 {
+    if (g_pos + 1 >= g_src_len) {
+        return 0;
+    }
+    return load8(g_src + g_pos + 1);
+}
+
+fn skip_ws() {
+    while (g_pos < g_src_len) {
+        let c = peek_char();
+        if (c == ' ' || c == '\t' || c == '\r') {
+            g_pos = g_pos + 1;
+        } else if (c == '\n') {
+            g_line = g_line + 1;
+            g_pos = g_pos + 1;
+        } else if (c == '/' && peek_char2() == '/') {
+            g_pos = g_pos + 2;
+            while (g_pos < g_src_len && peek_char() != '\n') {
+                g_pos = g_pos + 1;
+            }
+        } else if (c == '/' && peek_char2() == '*') {
+            g_pos = g_pos + 2;
+            while (g_pos < g_src_len) {
+                if (peek_char() == '*' && peek_char2() == '/') {
+                    g_pos = g_pos + 2;
+                    break;
+                }
+                if (peek_char() == '\n') {
+                    g_line = g_line + 1;
+                }
+                g_pos = g_pos + 1;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+fn read_escape() -> i64 {
+    let c = peek_char();
+    g_pos = g_pos + 1;
+    if (c == 'n') { return 10; }
+    if (c == 'r') { return 13; }
+    if (c == 't') { return 9; }
+    if (c == '0') { return 0; }
+    if (c == '\\') { return 92; }
+    if (c == '\'') { return 39; }
+    if (c == '"') { return 34; }
+    return c;
+}
+
+fn check_kw(ptr: i64, len: i64, kw: i64) -> i64 {
+    return mem_eq(ptr, len, kw, str_len(kw));
+}
+
+fn next_tok() {
+    skip_ws();
+    if (g_pos >= g_src_len) {
+        g_tok = TOK_EOF;
+        return;
+    }
+
+    let c = peek_char();
+
+    // Identifiers and keywords
+    if (is_alpha(c) != 0) {
+        let start = g_pos;
+        while (g_pos < g_src_len && is_alnum(peek_char()) != 0) {
+            g_pos = g_pos + 1;
+        }
+        g_tok_str = g_src + start;
+        g_tok_len = g_pos - start;
+        if (check_kw(g_tok_str, g_tok_len, "fn") != 0) { g_tok = TOK_FN; return; }
+        if (check_kw(g_tok_str, g_tok_len, "let") != 0) { g_tok = TOK_LET; return; }
+        if (check_kw(g_tok_str, g_tok_len, "var") != 0) { g_tok = TOK_VAR; return; }
+        if (check_kw(g_tok_str, g_tok_len, "const") != 0) { g_tok = TOK_CONST; return; }
+        if (check_kw(g_tok_str, g_tok_len, "if") != 0) { g_tok = TOK_IF; return; }
+        if (check_kw(g_tok_str, g_tok_len, "else") != 0) { g_tok = TOK_ELSE; return; }
+        if (check_kw(g_tok_str, g_tok_len, "while") != 0) { g_tok = TOK_WHILE; return; }
+        if (check_kw(g_tok_str, g_tok_len, "break") != 0) { g_tok = TOK_BREAK; return; }
+        if (check_kw(g_tok_str, g_tok_len, "continue") != 0) { g_tok = TOK_CONTINUE; return; }
+        if (check_kw(g_tok_str, g_tok_len, "return") != 0) { g_tok = TOK_RETURN; return; }
+        if (check_kw(g_tok_str, g_tok_len, "true") != 0) { g_tok = TOK_TRUE; g_tok_val = 1; return; }
+        if (check_kw(g_tok_str, g_tok_len, "false") != 0) { g_tok = TOK_FALSE; g_tok_val = 0; return; }
+        g_tok = TOK_IDENT;
+        return;
+    }
+
+    // Numbers (decimal or hex)
+    if (is_digit(c) != 0) {
+        let val = 0;
+        if (c == '0' && (peek_char2() == 'x' || peek_char2() == 'X')) {
+            g_pos = g_pos + 2;
+            while (g_pos < g_src_len) {
+                let hv = hex_val(peek_char());
+                if (hv < 0) { break; }
+                val = (val << 4) | hv;
+                g_pos = g_pos + 1;
+            }
+        } else {
+            while (g_pos < g_src_len && is_digit(peek_char()) != 0) {
+                val = val * 10 + (peek_char() - '0');
+                g_pos = g_pos + 1;
+            }
+        }
+        g_tok = TOK_INT;
+        g_tok_val = val;
+        return;
+    }
+
+    // Character literal
+    if (c == '\'') {
+        g_pos = g_pos + 1;
+        let ch = 0;
+        if (peek_char() == '\\') {
+            g_pos = g_pos + 1;
+            ch = read_escape();
+        } else {
+            ch = peek_char();
+            g_pos = g_pos + 1;
+        }
+        if (peek_char() != '\'') {
+            fatal("unterminated char literal");
+        }
+        g_pos = g_pos + 1;
+        g_tok = TOK_INT;
+        g_tok_val = ch;
+        return;
+    }
+
+    // String literal (stored directly in rodata)
+    if (c == '"') {
+        g_pos = g_pos + 1;
+        let ro_off = g_rodata_len;
+        while (g_pos < g_src_len && peek_char() != '"') {
+            let ch = 0;
+            if (peek_char() == '\\') {
+                g_pos = g_pos + 1;
+                ch = read_escape();
+            } else {
+                ch = peek_char();
+                g_pos = g_pos + 1;
+            }
+            store8(g_rodata + g_rodata_len, ch);
+            g_rodata_len = g_rodata_len + 1;
+        }
+        if (peek_char() != '"') {
+            fatal("unterminated string literal");
+        }
+        g_pos = g_pos + 1;
+        store8(g_rodata + g_rodata_len, 0);
+        g_rodata_len = g_rodata_len + 1;
+        g_tok = TOK_STR;
+        g_tok_val = ro_off;
+        return;
+    }
+
+    // Two-character operators
+    let c2 = peek_char2();
+    if (c == '-' && c2 == '>') { g_pos = g_pos + 2; g_tok = TOK_ARROW; return; }
+    if (c == '=' && c2 == '=') { g_pos = g_pos + 2; g_tok = TOK_EQ; return; }
+    if (c == '!' && c2 == '=') { g_pos = g_pos + 2; g_tok = TOK_NE; return; }
+    if (c == '<' && c2 == '=') { g_pos = g_pos + 2; g_tok = TOK_LE; return; }
+    if (c == '>' && c2 == '=') { g_pos = g_pos + 2; g_tok = TOK_GE; return; }
+    if (c == '<' && c2 == '<') { g_pos = g_pos + 2; g_tok = TOK_SHL; return; }
+    if (c == '>' && c2 == '>') { g_pos = g_pos + 2; g_tok = TOK_SHR; return; }
+    if (c == '&' && c2 == '&') { g_pos = g_pos + 2; g_tok = TOK_AND; return; }
+    if (c == '|' && c2 == '|') { g_pos = g_pos + 2; g_tok = TOK_OR; return; }
+
+    // Single-character tokens
+    g_pos = g_pos + 1;
+    if (c == '(') { g_tok = TOK_LPAREN; return; }
+    if (c == ')') { g_tok = TOK_RPAREN; return; }
+    if (c == '{') { g_tok = TOK_LBRACE; return; }
+    if (c == '}') { g_tok = TOK_RBRACE; return; }
+    if (c == ',') { g_tok = TOK_COMMA; return; }
+    if (c == ';') { g_tok = TOK_SEMI; return; }
+    if (c == ':') { g_tok = TOK_COLON; return; }
+    if (c == '=') { g_tok = TOK_ASSIGN; return; }
+    if (c == '+') { g_tok = TOK_PLUS; return; }
+    if (c == '-') { g_tok = TOK_MINUS; return; }
+    if (c == '*') { g_tok = TOK_STAR; return; }
+    if (c == '/') { g_tok = TOK_SLASH; return; }
+    if (c == '%') { g_tok = TOK_PERCENT; return; }
+    if (c == '&') { g_tok = TOK_AMP; return; }
+    if (c == '|') { g_tok = TOK_PIPE; return; }
+    if (c == '^') { g_tok = TOK_CARET; return; }
+    if (c == '~') { g_tok = TOK_TILDE; return; }
+    if (c == '!') { g_tok = TOK_BANG; return; }
+    if (c == '<') { g_tok = TOK_LT; return; }
+    if (c == '>') { g_tok = TOK_GT; return; }
+
+    fatal("unexpected character");
+}
+
+fn expect(t: i64) {
+    if (g_tok != t) {
+        fatal("unexpected token");
+    }
+    next_tok();
+}
+
+// ============================================================================
+// 6. Code Generation Backend (ARM64 + x86-64)
+// ============================================================================
+
+fn arm_mov_imm(rd: i64, val: i64) {
+    let c0 = val & 0xFFFF;
+    let c1 = (val >> 16) & 0xFFFF;
+    let c2 = (val >> 32) & 0xFFFF;
+    let c3 = (val >> 48) & 0xFFFF;
+    // MOVZ Xd, #c0
+    emit32(0xD2800000 | (c0 << 5) | rd);
+    if (c1 != 0) { emit32(0xF2A00000 | (c1 << 5) | rd); }
+    if (c2 != 0) { emit32(0xF2C00000 | (c2 << 5) | rd); }
+    if (c3 != 0) { emit32(0xF2E00000 | (c3 << 5) | rd); }
+}
+
+fn arm_mov_reg(rd: i64, rm: i64) {
+    emit32(0xAA0003E0 | (rm << 16) | rd);
+}
+
+fn arm_push(rt: i64) {
+    // STR Xt, [SP, #-16]!
+    emit32(0xF81F0FE0 | rt);
+}
+
+fn arm_pop(rt: i64) {
+    // LDR Xt, [SP], #16
+    emit32(0xF84107E0 | rt);
+}
+
+fn arm_local_addr(rd: i64, slot: i64) {
+    let off = (slot + 1) * 8;
+    // SUB Xd, X29, #off (off <= 4095)
+    emit32(0xD10003A0 | (off << 10) | rd);
+}
+
+fn gen_entry(main_idx: i64, init_idx: i64) {
+    if (g_target == OS_MACOS_ARM64) {
+        // dyld enters with x0=argc, x1=argv; save across __init_globals
+        // STP X0, X1, [SP, #-16]!
+        emit32(0xA9BF07E0);
+        // BL __init_globals
+        add_patch(PATCH_CALL, g_code_len, init_idx);
+        emit32(0x94000000);
+        // LDP X0, X1, [SP], #16
+        emit32(0xA8C107E0);
+        // BL main (patched later)
+        add_patch(PATCH_CALL, g_code_len, main_idx);
+        emit32(0x94000000);
+        // MOV X16, #1 (SYS_exit)
+        emit32(0xD2800030);
+        // SVC #0x80
+        emit32(0xD4001001);
+    } else {
+        // Linux x86-64: [rsp]=argc, rsp+8=argv
+        // mov rdi, [rsp]
+        emit8(0x48); emit8(0x8B); emit8(0x3C); emit8(0x24);
+        // lea rsi, [rsp+8]
+        emit8(0x48); emit8(0x8D); emit8(0x74); emit8(0x24); emit8(0x08);
+        // and rsp, -16
+        emit8(0x48); emit8(0x83); emit8(0xE4); emit8(0xF0);
+        // push rdi; push rsi
+        emit8(0x57); emit8(0x56);
+        // call __init_globals
+        emit8(0xE8);
+        add_patch(PATCH_CALL, g_code_len, init_idx);
+        emit32(0);
+        // pop rsi; pop rdi
+        emit8(0x5E); emit8(0x5F);
+        // call main
+        emit8(0xE8);
+        add_patch(PATCH_CALL, g_code_len, main_idx);
+        emit32(0);
+        // mov rdi, rax
+        emit8(0x48); emit8(0x89); emit8(0xC7);
+        // mov eax, 60 (SYS_exit)
+        emit8(0xB8); emit32(60);
+        // syscall
+        emit8(0x0F); emit8(0x05);
+    }
+}
+
+fn gen_prologue(nparams: i64) -> i64 {
+    let patch_pos = 0;
+    if (g_target == OS_MACOS_ARM64) {
+        // STP X29, X30, [SP, #-16]!
+        emit32(0xA9BF7BFD);
+        // MOV X29, SP
+        emit32(0x910003FD);
+        // Placeholder: SUB SP, SP, #frame_size (patched in gen_finish_fn)
+        patch_pos = g_code_len;
+        emit32(0xD10003FF);
+        // Save incoming params x0..x5 into local slots
+        let i = 0;
+        while (i < nparams) {
+            arm_local_addr(9, i);
+            // STR Xi, [X9]
+            emit32(0xF9000120 | i);
+            i = i + 1;
+        }
+    } else {
+        // push rbp; mov rbp, rsp
+        emit8(0x55);
+        emit8(0x48); emit8(0x89); emit8(0xE5);
+        // sub rsp, imm32 (patched in gen_finish_fn)
+        emit8(0x48); emit8(0x81); emit8(0xEC);
+        patch_pos = g_code_len;
+        emit32(0);
+        // Save incoming params rdi, rsi, rdx, rcx, r8, r9
+        let i = 0;
+        while (i < nparams) {
+            let disp = -(i + 1) * 8;
+            if (i == 0) { emit8(0x48); emit8(0x89); emit8(0xBD); emit32(disp); }
+            if (i == 1) { emit8(0x48); emit8(0x89); emit8(0xB5); emit32(disp); }
+            if (i == 2) { emit8(0x48); emit8(0x89); emit8(0x95); emit32(disp); }
+            if (i == 3) { emit8(0x48); emit8(0x89); emit8(0x8D); emit32(disp); }
+            if (i == 4) { emit8(0x4C); emit8(0x89); emit8(0x85); emit32(disp); }
+            if (i == 5) { emit8(0x4C); emit8(0x89); emit8(0x8D); emit32(disp); }
+            i = i + 1;
+        }
+    }
+    return patch_pos;
+}
+
+fn gen_finish_fn(patch_pos: i64, nlocals: i64) {
+    let frame = align_up(nlocals * 8, 16);
+    if (g_target == OS_MACOS_ARM64) {
+        patch32(patch_pos, 0xD10003FF | (frame << 10));
+    } else {
+        patch32(patch_pos, frame);
+    }
+}
+
+fn gen_epilogue() {
+    if (g_target == OS_MACOS_ARM64) {
+        // MOV SP, X29
+        emit32(0x910003BF);
+        // LDP X29, X30, [SP], #16
+        emit32(0xA8C17BFD);
+        // RET
+        emit32(0xD65F03C0);
+    } else {
+        // mov rsp, rbp; pop rbp; ret
+        emit8(0x48); emit8(0x89); emit8(0xEC);
+        emit8(0x5D);
+        emit8(0xC3);
+    }
+}
+
+fn gen_imm(val: i64) {
+    if (g_target == OS_MACOS_ARM64) {
+        arm_mov_imm(0, val);
+    } else {
+        // mov rax, imm64
+        emit8(0x48); emit8(0xB8); emit64(val);
+    }
+}
+
+fn gen_push() {
+    if (g_target == OS_MACOS_ARM64) {
+        arm_push(0);
+    } else {
+        emit8(0x50); // push rax
+    }
+}
+
+fn gen_pop_to_lhs_move_rhs() {
+    // Move current acc (rhs) into r1/rcx, pop lhs into acc (r0/rax)
+    if (g_target == OS_MACOS_ARM64) {
+        arm_mov_reg(1, 0);
+        arm_pop(0);
+    } else {
+        // mov rcx, rax; pop rax
+        emit8(0x48); emit8(0x89); emit8(0xC1);
+        emit8(0x58);
+    }
+}
+
+fn gen_load_local(slot: i64) {
+    if (g_target == OS_MACOS_ARM64) {
+        arm_local_addr(9, slot);
+        // LDR X0, [X9]
+        emit32(0xF9400120);
+    } else {
+        let disp = -(slot + 1) * 8;
+        emit8(0x48); emit8(0x8B); emit8(0x85); emit32(disp);
+    }
+}
+
+fn gen_store_local(slot: i64) {
+    if (g_target == OS_MACOS_ARM64) {
+        arm_local_addr(9, slot);
+        // STR X0, [X9]
+        emit32(0xF9000120);
+    } else {
+        let disp = -(slot + 1) * 8;
+        emit8(0x48); emit8(0x89); emit8(0x85); emit32(disp);
+    }
+}
+
+fn gen_addr_local(slot: i64) {
+    if (g_target == OS_MACOS_ARM64) {
+        arm_local_addr(0, slot);
+    } else {
+        let disp = -(slot + 1) * 8;
+        emit8(0x48); emit8(0x8D); emit8(0x85); emit32(disp);
+    }
+}
+
+fn gen_addr_global(idx: i64) {
+    if (g_target == OS_MACOS_ARM64) {
+        add_patch(PATCH_GLOBAL, g_code_len, idx);
+        // Placeholder: ADRP X0, #0; ADD X0, X0, #0
+        emit32(0x90000000);
+        emit32(0x91000000);
+    } else {
+        // mov rax, imm64 (patched)
+        emit8(0x48); emit8(0xB8);
+        add_patch(PATCH_GLOBAL, g_code_len, idx);
+        emit64(0);
+    }
+}
+
+fn gen_load_global(idx: i64) {
+    gen_addr_global(idx);
+    if (g_target == OS_MACOS_ARM64) {
+        // LDR X0, [X0]
+        emit32(0xF9400000);
+    } else {
+        // mov rax, [rax]
+        emit8(0x48); emit8(0x8B); emit8(0x00);
+    }
+}
+
+fn gen_store_global(idx: i64) {
+    // Value is in x0/rax; preserve it, compute addr, store
+    if (g_target == OS_MACOS_ARM64) {
+        arm_mov_reg(9, 0);
+        gen_addr_global(idx);
+        // STR X9, [X0]
+        emit32(0xF9000009);
+        arm_mov_reg(0, 9);
+    } else {
+        // mov rcx, rax
+        emit8(0x48); emit8(0x89); emit8(0xC1);
+        gen_addr_global(idx);
+        // mov [rax], rcx; mov rax, rcx
+        emit8(0x48); emit8(0x89); emit8(0x08);
+        emit8(0x48); emit8(0x89); emit8(0xC8);
+    }
+}
+
+fn gen_str_addr(ro_off: i64) {
+    if (g_target == OS_MACOS_ARM64) {
+        add_patch(PATCH_RODATA, g_code_len, ro_off);
+        emit32(0x90000000);
+        emit32(0x91000000);
+    } else {
+        emit8(0x48); emit8(0xB8);
+        add_patch(PATCH_RODATA, g_code_len, ro_off);
+        emit64(0);
+    }
+}
+
+fn gen_unary(op: i64) {
+    if (g_target == OS_MACOS_ARM64) {
+        if (op == TOK_MINUS) {
+            // NEG X0, X0
+            emit32(0xCB0003E0);
+        } else if (op == TOK_TILDE) {
+            // MVN X0, X0
+            emit32(0xAA2003E0);
+        } else if (op == TOK_BANG) {
+            // CMP X0, #0; CSET X0, EQ
+            emit32(0xF100001F);
+            emit32(0x9A9F17E0);
+        }
+    } else {
+        if (op == TOK_MINUS) {
+            emit8(0x48); emit8(0xF7); emit8(0xD8);
+        } else if (op == TOK_TILDE) {
+            emit8(0x48); emit8(0xF7); emit8(0xD0);
+        } else if (op == TOK_BANG) {
+            emit8(0x48); emit8(0x85); emit8(0xC0);
+            emit8(0x0F); emit8(0x94); emit8(0xC0);
+            emit8(0x48); emit8(0x0F); emit8(0xB6); emit8(0xC0);
+        }
+    }
+}
+
+fn gen_binop(op: i64) {
+    gen_pop_to_lhs_move_rhs();
+    if (g_target == OS_MACOS_ARM64) {
+        // lhs = X0, rhs = X1, result -> X0
+        if (op == TOK_PLUS) { emit32(0x8B010000); return; }
+        if (op == TOK_MINUS) { emit32(0xCB010000); return; }
+        if (op == TOK_STAR) { emit32(0x9B017C00); return; }
+        if (op == TOK_SLASH) { emit32(0x9AC10C00); return; }
+        if (op == TOK_PERCENT) {
+            // SDIV X9, X0, X1; MSUB X0, X9, X1, X0
+            emit32(0x9AC10C09);
+            emit32(0x9B018120);
+            return;
+        }
+        if (op == TOK_AMP) { emit32(0x8A010000); return; }
+        if (op == TOK_PIPE) { emit32(0xAA010000); return; }
+        if (op == TOK_CARET) { emit32(0xCA010000); return; }
+        if (op == TOK_SHL) { emit32(0x9AC12000); return; }
+        if (op == TOK_SHR) { emit32(0x9AC12400); return; }
+        // Comparisons: CMP X0, X1
+        emit32(0xEB01001F);
+        if (op == TOK_EQ) { emit32(0x9A9F17E0); return; }
+        if (op == TOK_NE) { emit32(0x9A9F07E0); return; }
+        if (op == TOK_LT) { emit32(0x9A9FA7E0); return; }
+        if (op == TOK_LE) { emit32(0x9A9FC7E0); return; }
+        if (op == TOK_GT) { emit32(0x9A9FD7E0); return; }
+        if (op == TOK_GE) { emit32(0x9A9FB7E0); return; }
+    } else {
+        // lhs = rax, rhs = rcx, result -> rax
+        if (op == TOK_PLUS) { emit8(0x48); emit8(0x01); emit8(0xC8); return; }
+        if (op == TOK_MINUS) { emit8(0x48); emit8(0x29); emit8(0xC8); return; }
+        if (op == TOK_STAR) { emit8(0x48); emit8(0x0F); emit8(0xAF); emit8(0xC1); return; }
+        if (op == TOK_SLASH) {
+            emit8(0x48); emit8(0x99);
+            emit8(0x48); emit8(0xF7); emit8(0xF9);
+            return;
+        }
+        if (op == TOK_PERCENT) {
+            emit8(0x48); emit8(0x99);
+            emit8(0x48); emit8(0xF7); emit8(0xF9);
+            emit8(0x48); emit8(0x89); emit8(0xD0);
+            return;
+        }
+        if (op == TOK_AMP) { emit8(0x48); emit8(0x21); emit8(0xC8); return; }
+        if (op == TOK_PIPE) { emit8(0x48); emit8(0x09); emit8(0xC8); return; }
+        if (op == TOK_CARET) { emit8(0x48); emit8(0x31); emit8(0xC8); return; }
+        if (op == TOK_SHL) { emit8(0x48); emit8(0xD3); emit8(0xE0); return; }
+        if (op == TOK_SHR) { emit8(0x48); emit8(0xD3); emit8(0xE8); return; }
+        // Comparisons: cmp rax, rcx; setCC al; movzx rax, al
+        emit8(0x48); emit8(0x39); emit8(0xC8);
+        emit8(0x0F);
+        if (op == TOK_EQ) { emit8(0x94); }
+        if (op == TOK_NE) { emit8(0x95); }
+        if (op == TOK_LT) { emit8(0x9C); }
+        if (op == TOK_LE) { emit8(0x9E); }
+        if (op == TOK_GT) { emit8(0x9F); }
+        if (op == TOK_GE) { emit8(0x9D); }
+        emit8(0xC0);
+        emit8(0x48); emit8(0x0F); emit8(0xB6); emit8(0xC0);
+    }
+}
+
+fn gen_jz() -> i64 {
+    if (g_target == OS_MACOS_ARM64) {
+        let pos = g_code_len;
+        // CBZ X0, #0
+        emit32(0xB4000000);
+        return pos;
+    }
+    // test rax, rax; jz rel32
+    emit8(0x48); emit8(0x85); emit8(0xC0);
+    emit8(0x0F); emit8(0x84);
+    let pos = g_code_len;
+    emit32(0);
+    return pos;
+}
+
+fn gen_jnz() -> i64 {
+    if (g_target == OS_MACOS_ARM64) {
+        let pos = g_code_len;
+        // CBNZ X0, #0
+        emit32(0xB5000000);
+        return pos;
+    }
+    // test rax, rax; jnz rel32
+    emit8(0x48); emit8(0x85); emit8(0xC0);
+    emit8(0x0F); emit8(0x85);
+    let pos = g_code_len;
+    emit32(0);
+    return pos;
+}
+
+fn gen_jmp() -> i64 {
+    if (g_target == OS_MACOS_ARM64) {
+        let pos = g_code_len;
+        // B #0
+        emit32(0x14000000);
+        return pos;
+    }
+    emit8(0xE9);
+    let pos = g_code_len;
+    emit32(0);
+    return pos;
+}
+
+fn patch_cond_branch(pos: i64, target: i64) {
+    if (g_target == OS_MACOS_ARM64) {
+        let inst = load32(g_code + pos);
+        let delta = (target - pos) / 4;
+        patch32(pos, (inst & 0xFF00001F) | ((delta & 0x7FFFF) << 5));
+    } else {
+        let rel = target - (pos + 4);
+        patch32(pos, rel);
+    }
+}
+
+fn patch_jmp(pos: i64, target: i64) {
+    if (g_target == OS_MACOS_ARM64) {
+        let delta = (target - pos) / 4;
+        patch32(pos, 0x14000000 | (delta & 0x3FFFFFF));
+    } else {
+        let rel = target - (pos + 4);
+        patch32(pos, rel);
+    }
+}
+
+fn gen_mem_load(bits: i64) {
+    // Address is in x0/rax
+    if (g_target == OS_MACOS_ARM64) {
+        if (bits == 8) { emit32(0x39400000); }
+        if (bits == 32) { emit32(0xB9400000); }
+        if (bits == 64) { emit32(0xF9400000); }
+    } else {
+        if (bits == 8) { emit8(0x48); emit8(0x0F); emit8(0xB6); emit8(0x00); }
+        if (bits == 32) { emit8(0x8B); emit8(0x00); }
+        if (bits == 64) { emit8(0x48); emit8(0x8B); emit8(0x00); }
+    }
+}
+
+fn gen_mem_store(bits: i64) {
+    // addr was pushed, val is in x0/rax -> pop addr into x0/rax, val in x1/rcx
+    gen_pop_to_lhs_move_rhs();
+    if (g_target == OS_MACOS_ARM64) {
+        if (bits == 8) { emit32(0x39000001); }
+        if (bits == 32) { emit32(0xB9000001); }
+        if (bits == 64) { emit32(0xF9000001); }
+    } else {
+        if (bits == 8) { emit8(0x88); emit8(0x08); }
+        if (bits == 32) { emit8(0x89); emit8(0x08); }
+        if (bits == 64) { emit8(0x48); emit8(0x89); emit8(0x08); }
+    }
+}
+
+fn gen_call_pop_args(nargs: i64) {
+    let i = nargs - 1;
+    while (i >= 0) {
+        if (g_target == OS_MACOS_ARM64) {
+            arm_pop(i);
+        } else {
+            if (i == 0) { emit8(0x5F); } // pop rdi
+            if (i == 1) { emit8(0x5E); } // pop rsi
+            if (i == 2) { emit8(0x5A); } // pop rdx
+            if (i == 3) { emit8(0x59); } // pop rcx
+            if (i == 4) { emit8(0x41); emit8(0x58); } // pop r8
+            if (i == 5) { emit8(0x41); emit8(0x59); } // pop r9
+        }
+        i = i - 1;
+    }
+}
+
+fn gen_call(fn_idx: i64, nargs: i64) {
+    gen_call_pop_args(nargs);
+    if (g_target == OS_MACOS_ARM64) {
+        add_patch(PATCH_CALL, g_code_len, fn_idx);
+        emit32(0x94000000);
+    } else {
+        emit8(0xE8);
+        add_patch(PATCH_CALL, g_code_len, fn_idx);
+        emit32(0);
+    }
+}
+
+fn gen_syscall(nargs: i64) {
+    // Args pushed on stack: [num, a1, a2, ..., a(nargs-1)]
+    let i = nargs - 1;
+    while (i >= 0) {
+        if (g_target == OS_MACOS_ARM64) {
+            if (i == 0) {
+                arm_pop(16); // x16 = syscall num
+            } else {
+                arm_pop(i - 1); // x0..x5
+            }
+        } else {
+            if (i == 0) { emit8(0x58); } // pop rax
+            if (i == 1) { emit8(0x5F); } // pop rdi
+            if (i == 2) { emit8(0x5E); } // pop rsi
+            if (i == 3) { emit8(0x5A); } // pop rdx
+            if (i == 4) { emit8(0x41); emit8(0x5A); } // pop r10
+            if (i == 5) { emit8(0x41); emit8(0x58); } // pop r8
+            if (i == 6) { emit8(0x41); emit8(0x59); } // pop r9
+        }
+        i = i - 1;
+    }
+    if (g_target == OS_MACOS_ARM64) {
+        // SVC #0x80
+        emit32(0xD4001001);
+        // Normalize carry flag error to -errno: B.CC +8; NEG X0, X0
+        emit32(0x54000043);
+        emit32(0xCB0003E0);
+    } else {
+        // syscall
+        emit8(0x0F); emit8(0x05);
+    }
+}
+
+// ============================================================================
+// 7. Recursive-Descent Parser
+// ============================================================================
+
+fn skip_type_ann() {
+    if (g_tok == TOK_COLON) {
+        next_tok();
+        if (g_tok == TOK_STAR) {
+            next_tok();
+        }
+        expect(TOK_IDENT);
+    }
+}
+
+fn parse_const_atom() -> i64 {
+    if (g_tok == TOK_MINUS) {
+        next_tok();
+        return -parse_const_atom();
+    }
+    if (g_tok == TOK_INT || g_tok == TOK_TRUE || g_tok == TOK_FALSE) {
+        let v = g_tok_val;
+        next_tok();
+        return v;
+    }
+    if (g_tok == TOK_IDENT) {
+        let idx = find_const(g_tok_str, g_tok_len);
+        if (idx < 0) {
+            fatal("undefined constant");
+        }
+        next_tok();
+        return load64(g_const_val + idx * 8);
+    }
+    if (g_tok == TOK_LPAREN) {
+        next_tok();
+        let v = parse_const_expr();
+        expect(TOK_RPAREN);
+        return v;
+    }
+    fatal("expected constant expression");
+    return 0;
+}
+
+fn parse_const_expr() -> i64 {
+    let v = parse_const_atom();
+    while (g_tok == TOK_PLUS || g_tok == TOK_MINUS || g_tok == TOK_STAR || g_tok == TOK_SHL || g_tok == TOK_PIPE) {
+        let op = g_tok;
+        next_tok();
+        let r = parse_const_atom();
+        if (op == TOK_PLUS) { v = v + r; }
+        if (op == TOK_MINUS) { v = v - r; }
+        if (op == TOK_STAR) { v = v * r; }
+        if (op == TOK_SHL) { v = v << r; }
+        if (op == TOK_PIPE) { v = v | r; }
+    }
+    return v;
+}
+
+fn parse_primary() {
+    if (g_tok == TOK_INT || g_tok == TOK_TRUE || g_tok == TOK_FALSE) {
+        gen_imm(g_tok_val);
+        next_tok();
+        return;
+    }
+    if (g_tok == TOK_STR) {
+        gen_str_addr(g_tok_val);
+        next_tok();
+        return;
+    }
+    if (g_tok == TOK_LPAREN) {
+        next_tok();
+        parse_expr();
+        expect(TOK_RPAREN);
+        return;
+    }
+    if (g_tok == TOK_AMP) {
+        next_tok();
+        if (g_tok != TOK_IDENT) {
+            fatal("expected identifier after &");
+        }
+        let nptr = g_tok_str;
+        let nlen = g_tok_len;
+        next_tok();
+        let loc = find_local(nptr, nlen);
+        if (loc >= 0) {
+            gen_addr_local(loc);
+            return;
+        }
+        let gl = find_global(nptr, nlen);
+        if (gl >= 0) {
+            gen_addr_global(gl);
+            return;
+        }
+        fatal("undefined variable for &");
+        return;
+    }
+    if (g_tok == TOK_IDENT) {
+        let nptr = g_tok_str;
+        let nlen = g_tok_len;
+        next_tok();
+
+        // Function or intrinsic call
+        if (g_tok == TOK_LPAREN) {
+            next_tok();
+
+            if (check_kw(nptr, nlen, "target_os") != 0) {
+                expect(TOK_RPAREN);
+                gen_imm(g_target);
+                return;
+            }
+            if (check_kw(nptr, nlen, "load8") != 0) {
+                parse_expr();
+                expect(TOK_RPAREN);
+                gen_mem_load(8);
+                return;
+            }
+            if (check_kw(nptr, nlen, "load32") != 0) {
+                parse_expr();
+                expect(TOK_RPAREN);
+                gen_mem_load(32);
+                return;
+            }
+            if (check_kw(nptr, nlen, "load64") != 0) {
+                parse_expr();
+                expect(TOK_RPAREN);
+                gen_mem_load(64);
+                return;
+            }
+            if (check_kw(nptr, nlen, "store8") != 0) {
+                parse_expr();
+                gen_push();
+                expect(TOK_COMMA);
+                parse_expr();
+                expect(TOK_RPAREN);
+                gen_mem_store(8);
+                return;
+            }
+            if (check_kw(nptr, nlen, "store32") != 0) {
+                parse_expr();
+                gen_push();
+                expect(TOK_COMMA);
+                parse_expr();
+                expect(TOK_RPAREN);
+                gen_mem_store(32);
+                return;
+            }
+            if (check_kw(nptr, nlen, "store64") != 0) {
+                parse_expr();
+                gen_push();
+                expect(TOK_COMMA);
+                parse_expr();
+                expect(TOK_RPAREN);
+                gen_mem_store(64);
+                return;
+            }
+            if (check_kw(nptr, nlen, "syscall") != 0) {
+                let nargs = 0;
+                if (g_tok != TOK_RPAREN) {
+                    parse_expr();
+                    gen_push();
+                    nargs = nargs + 1;
+                    while (g_tok == TOK_COMMA) {
+                        next_tok();
+                        parse_expr();
+                        gen_push();
+                        nargs = nargs + 1;
+                    }
+                }
+                expect(TOK_RPAREN);
+                gen_syscall(nargs);
+                return;
+            }
+
+            // Normal function call
+            let nargs = 0;
+            if (g_tok != TOK_RPAREN) {
+                parse_expr();
+                gen_push();
+                nargs = nargs + 1;
+                while (g_tok == TOK_COMMA) {
+                    next_tok();
+                    parse_expr();
+                    gen_push();
+                    nargs = nargs + 1;
+                }
+            }
+            expect(TOK_RPAREN);
+            let fn_idx = find_or_add_fn(nptr, nlen);
+            gen_call(fn_idx, nargs);
+            return;
+        }
+
+        // Variable or constant reference
+        let loc = find_local(nptr, nlen);
+        if (loc >= 0) {
+            gen_load_local(loc);
+            return;
+        }
+        let gl = find_global(nptr, nlen);
+        if (gl >= 0) {
+            gen_load_global(gl);
+            return;
+        }
+        let ci = find_const(nptr, nlen);
+        if (ci >= 0) {
+            gen_imm(load64(g_const_val + ci * 8));
+            return;
+        }
+        fatal("undefined identifier");
+        return;
+    }
+    fatal("expected expression");
+}
+
+fn parse_unary() {
+    if (g_tok == TOK_MINUS || g_tok == TOK_TILDE || g_tok == TOK_BANG) {
+        let op = g_tok;
+        next_tok();
+        parse_unary();
+        gen_unary(op);
+        return;
+    }
+    parse_primary();
+}
+
+fn parse_mul() {
+    parse_unary();
+    while (g_tok == TOK_STAR || g_tok == TOK_SLASH || g_tok == TOK_PERCENT) {
+        let op = g_tok;
+        next_tok();
+        gen_push();
+        parse_unary();
+        gen_binop(op);
+    }
+}
+
+fn parse_add() {
+    parse_mul();
+    while (g_tok == TOK_PLUS || g_tok == TOK_MINUS) {
+        let op = g_tok;
+        next_tok();
+        gen_push();
+        parse_mul();
+        gen_binop(op);
+    }
+}
+
+fn parse_shift() {
+    parse_add();
+    while (g_tok == TOK_SHL || g_tok == TOK_SHR) {
+        let op = g_tok;
+        next_tok();
+        gen_push();
+        parse_add();
+        gen_binop(op);
+    }
+}
+
+fn parse_rel() {
+    parse_shift();
+    while (g_tok == TOK_LT || g_tok == TOK_LE || g_tok == TOK_GT || g_tok == TOK_GE) {
+        let op = g_tok;
+        next_tok();
+        gen_push();
+        parse_shift();
+        gen_binop(op);
+    }
+}
+
+fn parse_eq() {
+    parse_rel();
+    while (g_tok == TOK_EQ || g_tok == TOK_NE) {
+        let op = g_tok;
+        next_tok();
+        gen_push();
+        parse_rel();
+        gen_binop(op);
+    }
+}
+
+fn parse_bitand() {
+    parse_eq();
+    while (g_tok == TOK_AMP) {
+        next_tok();
+        gen_push();
+        parse_eq();
+        gen_binop(TOK_AMP);
+    }
+}
+
+fn parse_bitxor() {
+    parse_bitand();
+    while (g_tok == TOK_CARET) {
+        next_tok();
+        gen_push();
+        parse_bitand();
+        gen_binop(TOK_CARET);
+    }
+}
+
+fn parse_bitor() {
+    parse_bitxor();
+    while (g_tok == TOK_PIPE) {
+        next_tok();
+        gen_push();
+        parse_bitxor();
+        gen_binop(TOK_PIPE);
+    }
+}
+
+fn parse_logand() {
+    parse_bitor();
+    while (g_tok == TOK_AND) {
+        next_tok();
+        let jfalse = gen_jz();
+        parse_bitor();
+        let jfalse2 = gen_jz();
+        gen_imm(1);
+        let jend = gen_jmp();
+        patch_cond_branch(jfalse, g_code_len);
+        patch_cond_branch(jfalse2, g_code_len);
+        gen_imm(0);
+        patch_jmp(jend, g_code_len);
+    }
+}
+
+fn parse_expr() {
+    parse_logand();
+    while (g_tok == TOK_OR) {
+        next_tok();
+        let jtrue = gen_jnz();
+        parse_logand();
+        let jtrue2 = gen_jnz();
+        gen_imm(0);
+        let jend = gen_jmp();
+        patch_cond_branch(jtrue, g_code_len);
+        patch_cond_branch(jtrue2, g_code_len);
+        gen_imm(1);
+        patch_jmp(jend, g_code_len);
+    }
+}
+
+fn parse_block() {
+    expect(TOK_LBRACE);
+    while (g_tok != TOK_RBRACE && g_tok != TOK_EOF) {
+        parse_stmt();
+    }
+    expect(TOK_RBRACE);
+}
+
+fn parse_stmt() {
+    if (g_tok == TOK_LET) {
+        next_tok();
+        if (g_tok != TOK_IDENT) {
+            fatal("expected variable name");
+        }
+        let nptr = g_tok_str;
+        let nlen = g_tok_len;
+        next_tok();
+        skip_type_ann();
+        let slot = add_local(nptr, nlen);
+        if (g_tok == TOK_ASSIGN) {
+            next_tok();
+            parse_expr();
+            gen_store_local(slot);
+        }
+        expect(TOK_SEMI);
+        return;
+    }
+
+    if (g_tok == TOK_IF) {
+        next_tok();
+        expect(TOK_LPAREN);
+        parse_expr();
+        expect(TOK_RPAREN);
+        let jfalse = gen_jz();
+        parse_block();
+        if (g_tok == TOK_ELSE) {
+            next_tok();
+            let jend = gen_jmp();
+            patch_cond_branch(jfalse, g_code_len);
+            if (g_tok == TOK_IF) {
+                parse_stmt();
+            } else {
+                parse_block();
+            }
+            patch_jmp(jend, g_code_len);
+        } else {
+            patch_cond_branch(jfalse, g_code_len);
+        }
+        return;
+    }
+
+    if (g_tok == TOK_WHILE) {
+        next_tok();
+        let loop_start = g_code_len;
+        expect(TOK_LPAREN);
+        parse_expr();
+        expect(TOK_RPAREN);
+        let jexit = gen_jz();
+
+        let depth = g_loop_depth;
+        store64(g_loop_cont + depth * 8, loop_start);
+        g_loop_depth = g_loop_depth + 1;
+
+        parse_block();
+
+        let jback = gen_jmp();
+        patch_jmp(jback, loop_start);
+
+        let loop_end = g_code_len;
+        patch_cond_branch(jexit, loop_end);
+
+        // Patch all breaks belonging to this loop depth
+        g_loop_depth = g_loop_depth - 1;
+        let i = 0;
+        while (i < g_break_count) {
+            if (load64(g_break_depth + i * 8) == depth) {
+                patch_jmp(load64(g_break_pos + i * 8), loop_end);
+                store64(g_break_depth + i * 8, -1);
+            }
+            i = i + 1;
+        }
+        return;
+    }
+
+    if (g_tok == TOK_BREAK) {
+        next_tok();
+        expect(TOK_SEMI);
+        if (g_loop_depth <= 0) {
+            fatal("break outside loop");
+        }
+        let j = gen_jmp();
+        let bi = g_break_count;
+        store64(g_break_pos + bi * 8, j);
+        store64(g_break_depth + bi * 8, g_loop_depth - 1);
+        g_break_count = g_break_count + 1;
+        return;
+    }
+
+    if (g_tok == TOK_CONTINUE) {
+        next_tok();
+        expect(TOK_SEMI);
+        if (g_loop_depth <= 0) {
+            fatal("continue outside loop");
+        }
+        let j = gen_jmp();
+        patch_jmp(j, load64(g_loop_cont + (g_loop_depth - 1) * 8));
+        return;
+    }
+
+    if (g_tok == TOK_RETURN) {
+        next_tok();
+        if (g_tok != TOK_SEMI) {
+            parse_expr();
+        } else {
+            gen_imm(0);
+        }
+        expect(TOK_SEMI);
+        gen_epilogue();
+        return;
+    }
+
+    // Check for assignment: IDENT '=' expr ';'
+    if (g_tok == TOK_IDENT) {
+        let save_pos = g_pos;
+        let save_line = g_line;
+        let nptr = g_tok_str;
+        let nlen = g_tok_len;
+        next_tok();
+        if (g_tok == TOK_ASSIGN) {
+            next_tok();
+            parse_expr();
+            let loc = find_local(nptr, nlen);
+            if (loc >= 0) {
+                gen_store_local(loc);
+            } else {
+                let gl = find_global(nptr, nlen);
+                if (gl >= 0) {
+                    gen_store_global(gl);
+                } else {
+                    fatal("assignment to undefined variable");
+                }
+            }
+            expect(TOK_SEMI);
+            return;
+        }
+        // Not an assignment; restore lexer state to re-parse as expression
+        g_pos = save_pos;
+        g_line = save_line;
+        g_tok = TOK_IDENT;
+        g_tok_str = nptr;
+        g_tok_len = nlen;
+    }
+
+    parse_expr();
+    expect(TOK_SEMI);
+}
+
+fn parse_fn() {
+    expect(TOK_FN);
+    if (g_tok != TOK_IDENT) {
+        fatal("expected function name");
+    }
+    let fn_idx = find_or_add_fn(g_tok_str, g_tok_len);
+    next_tok();
+
+    g_loc_count = 0;
+    g_break_count = 0;
+    g_loop_depth = 0;
+
+    expect(TOK_LPAREN);
+    let nparams = 0;
+    if (g_tok != TOK_RPAREN) {
+        if (g_tok != TOK_IDENT) { fatal("expected parameter name"); }
+        add_local(g_tok_str, g_tok_len);
+        next_tok();
+        skip_type_ann();
+        nparams = nparams + 1;
+        while (g_tok == TOK_COMMA) {
+            next_tok();
+            if (g_tok != TOK_IDENT) { fatal("expected parameter name"); }
+            add_local(g_tok_str, g_tok_len);
+            next_tok();
+            skip_type_ann();
+            nparams = nparams + 1;
+        }
+    }
+    expect(TOK_RPAREN);
+
+    if (g_tok == TOK_ARROW) {
+        next_tok();
+        if (g_tok == TOK_STAR) { next_tok(); }
+        expect(TOK_IDENT);
+    }
+
+    store64(g_fn_off + fn_idx * 8, g_code_len);
+    store64(g_fn_def + fn_idx * 8, 1);
+
+    let frame_patch = gen_prologue(nparams);
+    parse_block();
+    gen_imm(0);
+    gen_epilogue();
+    gen_finish_fn(frame_patch, g_loc_count);
+}
+
+fn parse_program() {
+    let main_idx = find_or_add_fn("main", 4);
+    let init_idx = find_or_add_fn("__init_globals", 14);
+    gen_entry(main_idx, init_idx);
+
+    next_tok();
+    while (g_tok != TOK_EOF) {
+        if (g_tok == TOK_CONST) {
+            next_tok();
+            if (g_tok != TOK_IDENT) { fatal("expected const name"); }
+            let nptr = g_tok_str;
+            let nlen = g_tok_len;
+            next_tok();
+            skip_type_ann();
+            expect(TOK_ASSIGN);
+            let val = parse_const_expr();
+            expect(TOK_SEMI);
+            add_const(nptr, nlen, val);
+        } else if (g_tok == TOK_VAR) {
+            next_tok();
+            if (g_tok != TOK_IDENT) { fatal("expected var name"); }
+            let nptr = g_tok_str;
+            let nlen = g_tok_len;
+            next_tok();
+            skip_type_ann();
+            let init_val = 0;
+            if (g_tok == TOK_ASSIGN) {
+                next_tok();
+                init_val = parse_const_expr();
+            }
+            expect(TOK_SEMI);
+            add_global(nptr, nlen, init_val);
+        } else if (g_tok == TOK_FN) {
+            parse_fn();
+        } else {
+            fatal("expected top-level declaration (const, var, fn)");
+        }
+    }
+
+    // Emit __init_globals for any non-zero global initializers
+    store64(g_fn_off + init_idx * 8, g_code_len);
+    store64(g_fn_def + init_idx * 8, 1);
+    let fp = gen_prologue(0);
+    let i = 0;
+    while (i < g_glob_count) {
+        let iv = load64(g_glob_init + i * 8);
+        if (iv != 0) {
+            gen_imm(iv);
+            gen_store_global(i);
+        }
+        i = i + 1;
+    }
+    gen_epilogue();
+    gen_finish_fn(fp, 0);
+}
+
+// ============================================================================
+// 8. Linking & Executable Generation
+// ============================================================================
+
+fn arm_patch_adrp_add(code_off: i64, pc_vaddr: i64, target_vaddr: i64) {
+    let pc_page = pc_vaddr & (~0xFFF);
+    let tgt_page = target_vaddr & (~0xFFF);
+    let delta_pages = (tgt_page - pc_page) / 4096;
+    let page_off = target_vaddr & 0xFFF;
+
+    let immlo = delta_pages & 3;
+    let immhi = (delta_pages >> 2) & 0x7FFFF;
+    let adrp = (1 << 31) | (immlo << 29) | (0x10 << 24) | (immhi << 5) | 0;
+    let add_inst = 0x91000000 | (page_off << 10) | 0;
+    patch32(code_off, adrp);
+    patch32(code_off + 4, add_inst);
+}
+
+fn resolve_patches(code_vaddr: i64, rodata_vaddr: i64, data_vaddr: i64) {
+    let i = 0;
+    while (i < g_patch_count) {
+        let kind = load64(g_patch_kind + i * 8);
+        let off = load64(g_patch_off + i * 8);
+        let id = load64(g_patch_id + i * 8);
+
+        if (kind == PATCH_CALL) {
+            if (load64(g_fn_def + id * 8) == 0) {
+                eprint("undefined function: ");
+                eprint(load64(g_fn_nptr + id * 8));
+                eprint("\n");
+                os_exit(1);
+            }
+            let fn_off = load64(g_fn_off + id * 8);
+            if (g_target == OS_MACOS_ARM64) {
+                let delta = (fn_off - off) / 4;
+                patch32(off, 0x94000000 | (delta & 0x3FFFFFF));
+            } else {
+                let rel = fn_off - (off + 4);
+                patch32(off, rel);
+            }
+        } else if (kind == PATCH_RODATA) {
+            let tgt = rodata_vaddr + id;
+            if (g_target == OS_MACOS_ARM64) {
+                arm_patch_adrp_add(off, code_vaddr + off, tgt);
+            } else {
+                patch64(off, tgt);
+            }
+        } else if (kind == PATCH_GLOBAL) {
+            let tgt = data_vaddr + id * 8;
+            if (g_target == OS_MACOS_ARM64) {
+                arm_patch_adrp_add(off, code_vaddr + off, tgt);
+            } else {
+                patch64(off, tgt);
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn build_macho_arm64() {
+    let page_size = 0x4000;
+    let cs_page = 4096;
+    let code_offset = 0x1000;
+    let vmaddr_base = 0x100000000;
+
+    let rodata_off_in_code = align_up(g_code_len, 8);
+    let total_text_data = rodata_off_in_code + g_rodata_len;
+    let text_aligned = align_up(code_offset + total_text_data, page_size);
+    let data_bytes = g_glob_count * 8;
+    if (data_bytes == 0) { data_bytes = 8; }
+    let data_aligned = align_up(data_bytes, page_size);
+
+    let code_vaddr = vmaddr_base + code_offset;
+    let rodata_vaddr = code_vaddr + rodata_off_in_code;
+    let data_vaddr = vmaddr_base + text_aligned;
+
+    resolve_patches(code_vaddr, rodata_vaddr, data_vaddr);
+
+    // Code signature sizing
+    let linkedit_offset = text_aligned;
+    let n_code_slots = linkedit_offset / cs_page;
+    let ident_len = 5; // "aupl\0"
+    let cd_fixed = 88;
+    let ident_offset = cd_fixed;
+    let hash_offset = ident_offset + ident_len;
+    let cd_len = hash_offset + n_code_slots * 32;
+    let sb_len = 20 + cd_len;
+    let linkedit_vmsize = align_up(sb_len, page_size);
+
+    // Load command sizes:
+    // 1. __PAGEZERO (72)
+    // 2. __TEXT + __text (72 + 80 = 152)
+    // 3. __DATA (72)
+    // 4. __LINKEDIT (72)
+    // 5. LC_LOAD_DYLINKER (32)
+    // 6. LC_LOAD_DYLIB (56)
+    // 7. LC_BUILD_VERSION (24)
+    // 8. LC_MAIN (24)
+    // 9. LC_CODE_SIGNATURE (16)
+    let sizeofcmds = 72 + 152 + 72 + 72 + 32 + 56 + 24 + 24 + 16;
+
+    g_out_len = 0;
+
+    // Mach-O 64-bit Header (32 bytes)
+    out_u32_le(0xFEEDFACF);   // MH_MAGIC_64
+    out_u32_le(0x0100000C);   // CPU_TYPE_ARM64
+    out_u32_le(0);            // CPU_SUBTYPE_ARM64_ALL
+    out_u32_le(2);            // MH_EXECUTE
+    out_u32_le(9);            // ncmds
+    out_u32_le(sizeofcmds);   // sizeofcmds
+    out_u32_le(0x00200085);   // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
+    out_u32_le(0);            // reserved
+
+    // 1. __PAGEZERO
+    out_u32_le(0x19); out_u32_le(72);
+    out_str_padded("__PAGEZERO", 16);
+    out_u64_le(0); out_u64_le(vmaddr_base);
+    out_u64_le(0); out_u64_le(0);
+    out_u32_le(0); out_u32_le(0); out_u32_le(0); out_u32_le(0);
+
+    // 2. __TEXT + __text section
+    out_u32_le(0x19); out_u32_le(152);
+    out_str_padded("__TEXT", 16);
+    out_u64_le(vmaddr_base); out_u64_le(text_aligned);
+    out_u64_le(0); out_u64_le(text_aligned);
+    out_u32_le(5); out_u32_le(5); out_u32_le(1); out_u32_le(0);
+
+    out_str_padded("__text", 16);
+    out_str_padded("__TEXT", 16);
+    out_u64_le(code_vaddr); out_u64_le(total_text_data);
+    out_u32_le(code_offset); out_u32_le(2);
+    out_u32_le(0); out_u32_le(0);
+    out_u32_le(0x80000400); out_u32_le(0); out_u32_le(0); out_u32_le(0);
+
+    // 3. __DATA (BSS)
+    out_u32_le(0x19); out_u32_le(72);
+    out_str_padded("__DATA", 16);
+    out_u64_le(data_vaddr); out_u64_le(data_aligned);
+    out_u64_le(0); out_u64_le(0);
+    out_u32_le(3); out_u32_le(3); out_u32_le(0); out_u32_le(0);
+
+    // 4. __LINKEDIT
+    out_u32_le(0x19); out_u32_le(72);
+    out_str_padded("__LINKEDIT", 16);
+    out_u64_le(data_vaddr + data_aligned); out_u64_le(linkedit_vmsize);
+    out_u64_le(linkedit_offset); out_u64_le(sb_len);
+    out_u32_le(1); out_u32_le(1); out_u32_le(0); out_u32_le(0);
+
+    // 5. LC_LOAD_DYLINKER (32 bytes)
+    out_u32_le(0x0E); out_u32_le(32); out_u32_le(12);
+    out_str_padded("/usr/lib/dyld", 20);
+
+    // 6. LC_LOAD_DYLIB (56 bytes)
+    out_u32_le(0x0C); out_u32_le(56); out_u32_le(24);
+    out_u32_le(2); out_u32_le(0x05140000); out_u32_le(0x00010000);
+    out_str_padded("/usr/lib/libSystem.B.dylib", 32);
+
+    // 7. LC_BUILD_VERSION (24 bytes)
+    out_u32_le(0x32); out_u32_le(24); out_u32_le(1);
+    out_u32_le(0x000E0000); out_u32_le(0x000E0000); out_u32_le(0);
+
+    // 8. LC_MAIN (24 bytes)
+    out_u32_le(0x80000028); out_u32_le(24);
+    out_u64_le(code_offset); out_u64_le(0);
+
+    // 9. LC_CODE_SIGNATURE (16 bytes)
+    out_u32_le(0x1D); out_u32_le(16);
+    out_u32_le(linkedit_offset); out_u32_le(sb_len);
+
+    // Pad to code_offset (0x1000)
+    out_zeros(code_offset - g_out_len);
+
+    // Emit code
+    mem_copy(g_out + g_out_len, g_code, g_code_len);
+    g_out_len = g_out_len + g_code_len;
+
+    // Pad to rodata
+    out_zeros(rodata_off_in_code - g_code_len);
+
+    // Emit rodata
+    mem_copy(g_out + g_out_len, g_rodata, g_rodata_len);
+    g_out_len = g_out_len + g_rodata_len;
+
+    // Pad to linkedit_offset (text_aligned)
+    out_zeros(linkedit_offset - g_out_len);
+
+    // Emit SuperBlob + CodeDirectory (big-endian)
+    out_u32_be(0xFADE0CC0);   // CSMAGIC_EMBEDDED_SIGNATURE
+    out_u32_be(sb_len);
+    out_u32_be(1);            // count = 1
+    out_u32_be(0);            // CSSLOT_CODEDIRECTORY
+    out_u32_be(20);           // offset
+
+    out_u32_be(0xFADE0C02);   // CSMAGIC_CODEDIRECTORY
+    out_u32_be(cd_len);
+    out_u32_be(0x20400);      // version
+    out_u32_be(0x20002);      // CS_ADHOC | CS_LINKER_SIGNED
+    out_u32_be(hash_offset);
+    out_u32_be(ident_offset);
+    out_u32_be(0);            // nSpecialSlots
+    out_u32_be(n_code_slots);
+    out_u32_be(linkedit_offset);
+    out_u8(32); out_u8(2); out_u8(0); out_u8(12);
+    out_u32_be(0); out_u32_be(0); out_u32_be(0); out_u32_be(0);
+    out_u64_be(0);            // codeLimit64
+    out_u64_be(0);            // execSegBase
+    out_u64_be(text_aligned); // execSegLimit
+    out_u64_be(1);            // CS_EXECSEG_MAIN_BINARY
+
+    // Identifier "aupl\0"
+    out_u8('a'); out_u8('u'); out_u8('p'); out_u8('l'); out_u8(0);
+
+    // SHA-256 hash of every 4KB page
+    let p = 0;
+    while (p < n_code_slots) {
+        sha256_emit_page(g_out + p * cs_page, cs_page);
+        p = p + 1;
+    }
+}
+
+fn build_elf_x86_64() {
+    let base_vaddr = 0x400000;
+    let code_offset = 0x1000;
+    let rodata_off_in_code = align_up(g_code_len, 8);
+    let file_size = code_offset + rodata_off_in_code + g_rodata_len;
+    let text_aligned = align_up(file_size, 0x1000);
+    let data_bytes = g_glob_count * 8;
+    if (data_bytes == 0) { data_bytes = 8; }
+    let data_aligned = align_up(data_bytes, 0x1000);
+
+    let code_vaddr = base_vaddr + code_offset;
+    let rodata_vaddr = code_vaddr + rodata_off_in_code;
+    let data_vaddr = base_vaddr + text_aligned;
+
+    resolve_patches(code_vaddr, rodata_vaddr, data_vaddr);
+
+    g_out_len = 0;
+
+    // ELF64 Header (64 bytes)
+    out_u8(0x7F); out_u8('E'); out_u8('L'); out_u8('F');
+    out_u8(2); // ELFCLASS64
+    out_u8(1); // ELFDATA2LSB
+    out_u8(1); // EV_CURRENT
+    out_u8(0); // ELFOSABI_NONE
+    out_zeros(8);
+    out_u16_le(2);          // ET_EXEC
+    out_u16_le(62);         // EM_X86_64
+    out_u32_le(1);          // EV_CURRENT
+    out_u64_le(code_vaddr); // e_entry
+    out_u64_le(64);         // e_phoff
+    out_u64_le(0);          // e_shoff
+    out_u32_le(0);          // e_flags
+    out_u16_le(64);         // e_ehsize
+    out_u16_le(56);         // e_phentsize
+    out_u16_le(2);          // e_phnum
+    out_u16_le(0);          // e_shentsize
+    out_u16_le(0);          // e_shnum
+    out_u16_le(0);          // e_shstrndx
+
+    // Program Header 0: PT_LOAD (R+X, code + rodata)
+    out_u32_le(1);          // PT_LOAD
+    out_u32_le(5);          // PF_R | PF_X
+    out_u64_le(0);          // p_offset
+    out_u64_le(base_vaddr); // p_vaddr
+    out_u64_le(base_vaddr); // p_paddr
+    out_u64_le(file_size);  // p_filesz
+    out_u64_le(file_size);  // p_memsz
+    out_u64_le(0x1000);     // p_align
+
+    // Program Header 1: PT_LOAD (R+W, BSS globals)
+    out_u32_le(1);            // PT_LOAD
+    out_u32_le(6);            // PF_R | PF_W
+    out_u64_le(0);            // p_offset
+    out_u64_le(data_vaddr);   // p_vaddr
+    out_u64_le(data_vaddr);   // p_paddr
+    out_u64_le(0);            // p_filesz
+    out_u64_le(data_aligned); // p_memsz
+    out_u64_le(0x1000);       // p_align
+
+    // Pad to code_offset (0x1000)
+    out_zeros(code_offset - g_out_len);
+
+    // Emit code
+    mem_copy(g_out + g_out_len, g_code, g_code_len);
+    g_out_len = g_out_len + g_code_len;
+
+    // Pad to rodata
+    out_zeros(rodata_off_in_code - g_code_len);
+
+    // Emit rodata
+    mem_copy(g_out + g_out_len, g_rodata, g_rodata_len);
+    g_out_len = g_out_len + g_rodata_len;
+}
+
+// ============================================================================
+// 9. Compiler Initialization & Entry Point
+// ============================================================================
+
+fn init_compiler() {
+    g_src = os_alloc(SRC_CAP);
+    g_code = os_alloc(CODE_CAP);
+    g_rodata = os_alloc(RODATA_CAP);
+    g_out = os_alloc(OUT_CAP);
+    g_names = os_alloc(NAME_POOL_CAP);
+
+    g_const_nptr = os_alloc(MAX_SYMS * 8);
+    g_const_nlen = os_alloc(MAX_SYMS * 8);
+    g_const_val = os_alloc(MAX_SYMS * 8);
+
+    g_glob_nptr = os_alloc(MAX_SYMS * 8);
+    g_glob_nlen = os_alloc(MAX_SYMS * 8);
+    g_glob_init = os_alloc(MAX_SYMS * 8);
+
+    g_fn_nptr = os_alloc(MAX_SYMS * 8);
+    g_fn_nlen = os_alloc(MAX_SYMS * 8);
+    g_fn_off = os_alloc(MAX_SYMS * 8);
+    g_fn_def = os_alloc(MAX_SYMS * 8);
+
+    g_loc_nptr = os_alloc(MAX_LOCALS * 8);
+    g_loc_nlen = os_alloc(MAX_LOCALS * 8);
+
+    g_patch_kind = os_alloc(MAX_PATCHES * 8);
+    g_patch_off = os_alloc(MAX_PATCHES * 8);
+    g_patch_id = os_alloc(MAX_PATCHES * 8);
+
+    g_loop_cont = os_alloc(MAX_LOOP_DEPTH * 8);
+    g_break_pos = os_alloc(MAX_LOOP_BREAKS * 8);
+    g_break_depth = os_alloc(MAX_LOOP_BREAKS * 8);
+
+    g_sha_k = os_alloc(256);
+    g_sha_w = os_alloc(256);
+    g_sha_h = os_alloc(32);
+    g_sha_blk = os_alloc(64);
+    sha256_init_k();
+
+    g_line = 1;
+}
+
+fn main(argc: i64, argv: i64) -> i64 {
+    if (argc < 3) {
+        eprint("Usage: auplc <input.aupl> <output> [--target arm64-macos | x86_64-linux]\n");
+        return 1;
+    }
+
+    init_compiler();
+    g_target = target_os();
+
+    let in_path = load64(argv + 8);
+    let out_path = load64(argv + 16);
+
+    if (argc >= 5) {
+        let flag = load64(argv + 24);
+        let tname = load64(argv + 32);
+        if (str_eq(flag, "--target") != 0) {
+            if (str_eq(tname, "arm64-macos") != 0) {
+                g_target = OS_MACOS_ARM64;
+            } else if (str_eq(tname, "x86_64-linux") != 0) {
+                g_target = OS_LINUX_X86_64;
+            } else {
+                eprint("auplc error: unknown target\n");
+                return 1;
+            }
+        }
+    }
+
+    // Read input file
+    let fd = os_open_read(in_path);
+    if (fd < 0) {
+        eprint("auplc error: cannot open input file\n");
+        return 1;
+    }
+    let total = 0;
+    while (true) {
+        let n = os_read(fd, g_src + total, 65536);
+        if (n <= 0) { break; }
+        total = total + n;
+    }
+    os_close(fd);
+    g_src_len = total;
+
+    // Compile
+    parse_program();
+
+    // Emit native executable
+    if (g_target == OS_MACOS_ARM64) {
+        build_macho_arm64();
+    } else {
+        build_elf_x86_64();
+    }
+
+    // Write output file
+    let ofd = os_open_write(out_path);
+    if (ofd < 0) {
+        eprint("auplc error: cannot open output file\n");
+        return 1;
+    }
+    let written = 0;
+    while (written < g_out_len) {
+        let n = os_write(ofd, g_out + written, g_out_len - written);
+        if (n <= 0) {
+            eprint("auplc error: write failed\n");
+            os_close(ofd);
+            return 1;
+        }
+        written = written + n;
+    }
+    os_close(ofd);
+    os_chmod(out_path, 493); // 0755
+
+    return 0;
+}
