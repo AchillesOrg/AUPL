@@ -1,0 +1,12 @@
+name: Bootstrap
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  self-rebuild:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh bootstrap/seed.sh
+      - run: timeout 10 ./auplc < bootstrap/compiler.aupl > stage2
+      - run: cmp auplc stage2
