@@ -1,0 +1,63 @@
+.TH AUPL 1 "December 2026" "AUPL" "Achilles Universal Programming Language"
+.SH NAME
+aupl \- self-hosting native compiler and CLI tool for the Achilles Universal Programming Language
+.SH SYNOPSIS
+.B aupl
+.I input.aupl output
+.RB [ \-\-target
+.IR arm64-macos | x86_64-linux ]
+.br
+.B aupl git init
+.RI [ directory ]
+.SH DESCRIPTION
+.B aupl
+is the self-hosting native compiler and command-line tool for the Achilles Universal Programming Language (AUPL), written entirely in AUPL. It compiles AUPL source files directly into standalone native executables for macOS ARM64 (Mach-O with an embedded SHA-256 ad-hoc code signature) and Linux x86-64 (static ELF64) without any external runtime, assembler, linker, or virtual machine.
+.SH COMMANDS
+.TP
+.BI "aupl " "input.aupl output" " [--target " "target" "]"
+Compiles the AUPL source file
+.I input.aupl
+into a native executable written to
+.I output
+with executable permissions (\fB0755\fR). By default, the target matches the host platform. Use
+.B \-\-target arm64-macos
+or
+.B \-\-target x86_64-linux
+to cross-compile.
+.TP
+.BI "aupl git init" " [directory]"
+Initializes a Git repository in
+.I directory
+(or the current working directory if omitted) and creates a
+.B .gitattributes
+file in the root directory of the repository containing GitHub Linguist override rules pointing the
+.B .aupl
+file extension to the AUPL language:
+.PP
+.RS
+.nf
+*.aupl linguist-language=AUPL
+*.aupl linguist-detectable=true
+.fi
+.RE
+.PP
+.RS
+Specifically,
+.B aupl git init
+creates the Git repository structure (\fB.git/\fR, \fB.git/objects/\fR, \fB.git/refs/heads/\fR, \fB.git/refs/tags/\fR, \fB.git/HEAD\fR pointing to \fBrefs/heads/main\fR, and \fB.git/config\fR) and writes \fB.gitattributes\fR in the repository root so Git and GitHub Linguist recognize \fB*.aupl\fR source files as AUPL.
+.RE
+.SH EXAMPLES
+.TP
+Compile an AUPL program for the host architecture:
+.B aupl hello.aupl hello && ./hello
+.TP
+Cross-compile an AUPL program for Linux x86-64:
+.B aupl hello.aupl hello-linux --target x86_64-linux
+.TP
+Initialize a new AUPL Git repository with .gitattributes:
+.B aupl git init my-aupl-project
+.SH SEE ALSO
+.BR git (1),
+.BR gitattributes (5)
+.SH AUTHOR
+AchillesOrg (https://github.com/AchillesOrg/AUPL)

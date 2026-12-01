@@ -24,7 +24,15 @@ echo "=== Step 5: Compile and execute AUPL language test suite ==="
 ./auplc-stage2 tests/suite.aupl test-suite-bin
 ./test-suite-bin
 
-echo "=== Step 6: Cross-compilation sanity check ==="
+echo "=== Step 6: Test aupl git init command ==="
+rm -rf /tmp/aupl_git_init_test
+./auplc-stage2 git init /tmp/aupl_git_init_test
+grep -q '^\*\.aupl linguist-language=AUPL$' /tmp/aupl_git_init_test/.gitattributes
+grep -q '^\*\.aupl linguist-detectable=true$' /tmp/aupl_git_init_test/.gitattributes
+git -C /tmp/aupl_git_init_test status --short
+rm -rf /tmp/aupl_git_init_test
+
+echo "=== Step 7: Cross-compilation sanity check ==="
 ./auplc-stage2 compiler/auplc.aupl auplc-cross-arm64 --target arm64-macos
 ./auplc-stage2 compiler/auplc.aupl auplc-cross-x86_64 --target x86_64-linux
 perl -ne 's/#.*//; s/[^01]//g; print pack("B*", $_) if length' bootstrap/stage0-arm64.bits > expected-arm64

@@ -205,6 +205,20 @@ fn os_chmod(path: i64, mode: i64) -> i64 {
     return syscall(90, path, mode);
 }
 
+fn os_mkdir(path: i64, mode: i64) -> i64 {
+    if (target_os() == OS_MACOS_ARM64) {
+        return syscall(136, path, mode);
+    }
+    return syscall(83, path, mode);
+}
+
+fn os_open_write_text(path: i64) -> i64 {
+    if (target_os() == OS_MACOS_ARM64) {
+        return syscall(5, path, 0x601, 420);
+    }
+    return syscall(2, path, 0x241, 420);
+}
+
 fn os_alloc(size: i64) -> i64 {
     if (target_os() == OS_MACOS_ARM64) {
         // SYS_mmap = 197, PROT_READ|PROT_WRITE = 3, MAP_PRIVATE|MAP_ANON = 0x1002
@@ -2356,17 +2370,99 @@ fn init_compiler() {
     g_line = 1;
 }
 
+fn print(s: i64) {
+    os_write(1, s, str_len(s));
+}
+
+fn write_text_file(path: i64, text: i64) -> i64 {
+    let fd = os_open_write_text(path);
+    if (fd < 0) {
+        return -1;
+    }
+    let len = str_len(text);
+    let written = 0;
+    while (written < len) {
+        let n = os_write(fd, text + written, len - written);
+        if (n <= 0) {
+            os_close(fd);
+            return -1;
+        }
+        written = written + n;
+    }
+    os_close(fd);
+    return 0;
+}
+
+fn join_path(dir: i64, rel: i64) -> i64 {
+    if (str_eq(dir, ".") != 0) {
+        return rel;
+    }
+    let dlen = str_len(dir);
+    let rlen = str_len(rel);
+    let buf = os_alloc(dlen + rlen + 2);
+    mem_copy(buf, dir, dlen);
+    let pos = dlen;
+    if (dlen > 0 && load8(dir + dlen - 1) != '/') {
+        store8(buf + pos, '/');
+        pos = pos + 1;
+    }
+    mem_copy(buf + pos, rel, rlen);
+    store8(buf + pos + rlen, 0);
+    return buf;
+}
+
+fn cmd_git_init(dir: i64) -> i64 {
+    if (str_eq(dir, ".") == 0) {
+        os_mkdir(dir, 493);
+    }
+    os_mkdir(join_path(dir, ".git"), 493);
+    os_mkdir(join_path(dir, ".git/objects"), 493);
+    os_mkdir(join_path(dir, ".git/refs"), 493);
+    os_mkdir(join_path(dir, ".git/refs/heads"), 493);
+    os_mkdir(join_path(dir, ".git/refs/tags"), 493);
+
+    if (write_text_file(join_path(dir, ".git/HEAD"), "ref: refs/heads/main\n") < 0) {
+        eprint("aupl git init error: failed to write .git/HEAD\n");
+        return 1;
+    }
+    if (write_text_file(join_path(dir, ".git/config"), "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n") < 0) {
+        eprint("aupl git init error: failed to write .git/config\n");
+        return 1;
+    }
+    if (write_text_file(join_path(dir, ".gitattributes"), "*.aupl linguist-language=AUPL\n*.aupl linguist-detectable=true\n") < 0) {
+        eprint("aupl git init error: failed to write .gitattributes\n");
+        return 1;
+    }
+
+    print("Initialized AUPL git repository with .gitattributes in ");
+    print(dir);
+    print("\n");
+    return 0;
+}
+
 fn main(argc: i64, argv: i64) -> i64 {
     if (argc < 3) {
-        eprint("Usage: auplc <input.aupl> <output> [--target arm64-macos | x86_64-linux]\n");
+        eprint("Usage:\n");
+        eprint("  aupl <input.aupl> <output> [--target arm64-macos | x86_64-linux]\n");
+        eprint("  aupl git init [directory]\n");
         return 1;
+    }
+
+    let arg1 = load64(argv + 8);
+    let arg2 = load64(argv + 16);
+    if (str_eq(arg1, "git") != 0 && str_eq(arg2, "init") != 0) {
+        let dir = ".";
+        if (argc >= 4) {
+            dir = load64(argv + 24);
+        }
+        return cmd_git_init(dir);
     }
 
     init_compiler();
     g_target = target_os();
 
-    let in_path = load64(argv + 8);
-    let out_path = load64(argv + 16);
+    let in_path = arg1;
+    let out_path = arg2;
 
     if (argc >= 5) {
         let flag = load64(argv + 24);

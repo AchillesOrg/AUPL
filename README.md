@@ -41,11 +41,18 @@ Or run the full bootstrap, self-compilation, cross-compilation, and language tes
 sh tests/run_tests.sh
 ```
 
-## Compiling Your Own AUPL Programs
+## Compiling & CLI Usage
 
 ```sh
+# Compile an AUPL program
 ./auplc-stage2 program.aupl program
 ./program
+
+# Initialize a Git repository with AUPL .gitattributes rules
+./auplc-stage2 git init my-project
+
+# View the manual page
+man man/aupl.1
 ```
 
 ## Repository Layout
@@ -53,6 +60,8 @@ sh tests/run_tests.sh
 - `bootstrap/seed.sh` — Platform-detecting binary notation decoder.
 - `bootstrap/stage0-arm64.bits` — Stage 0 macOS ARM64 Mach-O compiler in raw binary notation.
 - `bootstrap/stage0-x86_64.bits` — Stage 0 Linux x86-64 ELF compiler in raw binary notation.
-- `compiler/auplc.aupl` — Self-hosting AUPL compiler (frontend, ARM64 + x86-64 backends, SHA-256 Mach-O signer, ELF64 emitter).
+- `compiler/auplc.aupl` — Self-hosting AUPL compiler and `aupl` CLI (including `aupl git init`).
+- `man/aupl.1` — Manual page for `aupl`.
+- `.gitattributes` — GitHub Linguist override rules mapping `*.aupl` to AUPL.
 - `tests/suite.aupl` — Language feature and native file I/O test suite.
-- `tests/run_tests.sh` — End-to-end bootstrap, reproducibility, cross-compile, and test runner.
+- `tests/run_tests.sh` — End-to-end bootstrap, reproducibility, CLI, cross-compile, and test runner.
