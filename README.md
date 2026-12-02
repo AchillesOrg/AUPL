@@ -18,6 +18,12 @@ A self-hosting, natively compiled systems programming language with zero externa
   - Pointers and memory operations: `&var`, `load8`/`store8`, `load32`/`store32`, `load64`/`store64`.
   - Native OS syscalls (`syscall(num, ...)`) and file I/O.
 
+## Quick Install
+
+```sh
+curl -fsSL https://hub.mandrusia.tech/AchillesOrg/AUPL/raw/main/install.sh | sh
+```
+
 ## Quick Start & Reproducible Self-Compilation
 
 ```sh
