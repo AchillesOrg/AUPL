@@ -21,7 +21,7 @@ A self-hosting, natively compiled systems programming language with zero externa
 ## Quick Install
 
 ```sh
-curl -fsSL https://hub.mandrusia.tech/AchillesOrg/AUPL/raw/main/install.sh | sh
+curl -fsSL https://hub.mandrusia.com/AchillesOrg/AUPL/raw/main/install.sh | sh
 ```
 
 ## Quick Start & Reproducible Self-Compilation

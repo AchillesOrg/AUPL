@@ -4,7 +4,7 @@ set -eu
 REPO="AchillesOrg/AUPL"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
 MAN_DIR="${MAN_DIR:-$HOME/.local/share/man/man1}"
-REPO_URL="https://hub.mandrusia.tech/$REPO.git"
+REPO_URL="https://hub.mandrusia.com/$REPO.git"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
